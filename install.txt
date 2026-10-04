@@ -1,0 +1,4 @@
+.\gradlew.bat applyPatches
+.\gradlew.bat createMojmapBundlerJar
+.\gradlew.bat build
+java -Xmx4G -jar paper-server/build/libs/paper-bundler-*.jar nogui
