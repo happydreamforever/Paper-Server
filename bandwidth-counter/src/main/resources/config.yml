@@ -1,0 +1,6 @@
+# Interval between automatic per-player reports in the server log, in seconds.
+# A report is only logged if the player received traffic in the interval. 0 disables.
+auto-report-interval-seconds: 10
+
+# How many packet classes to include in each report / in /bytecounter output.
+top-n: 5

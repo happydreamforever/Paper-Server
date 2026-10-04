@@ -1,0 +1,7 @@
+# Partial paper-world-defaults.yml — applies to all worlds
+# (ops/network-tuning/README.md). Merge into run/config/paper-world-defaults.yml;
+# Paper regenerates missing keys.
+
+chunks:
+  # Default 10s: every shop/warp teleport re-buys the whole view after a 10s absence.
+  delay-chunk-unloads-by: 300s

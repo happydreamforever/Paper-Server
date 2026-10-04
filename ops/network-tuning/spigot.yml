@@ -1,0 +1,12 @@
+# Partial spigot.yml — entity traffic tuning (ops/network-tuning/README.md).
+# Merge into the existing run/spigot.yml; Paper fills missing keys with defaults.
+# players/other tracking intentionally left at default (PvP visibility).
+
+entity-tracking-range:
+  animals: 48
+  monsters: 48
+  misc: 48
+  display: 64
+
+merge-radius:
+  item: 2.5

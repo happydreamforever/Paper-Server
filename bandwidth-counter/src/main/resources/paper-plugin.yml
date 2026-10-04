@@ -1,0 +1,15 @@
+name: ByteCounter
+version: ${version}
+main: dev.happydreamforever.bandwidthcounter.ByteCounterPlugin
+description: Per-player outbound packet byte accounting for bandwidth diagnosis
+author: happydreamforever
+api-version: ${apiversion}
+commands:
+  bytecounter:
+    description: Show outbound packet/byte accounting for a player
+    usage: /bytecounter [player]
+    permission: bytecounter.use
+permissions:
+  bytecounter.use:
+    description: Allows inspecting per-player outbound packet accounting
+    default: op

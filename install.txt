@@ -2,3 +2,13 @@
 .\gradlew.bat createMojmapBundlerJar
 .\gradlew.bat build
 java -Xmx4G -jar paper-server/build/libs/paper-bundler-*.jar nogui
+
+# --- network bandwidth tuning (branch fix/network-bandwidth) ---
+# 1. Build the byte-counter diagnostics plugin:
+#      .\gradlew.bat :bandwidth-counter:build
+#    -> bandwidth-counter/build/libs/bandwidth-counter-*.jar  (drop into run/plugins/)
+# 2. Watch the log: "[auto] <player>: X.XX MB/s | <top packet classes>" every 10s.
+#    /bytecounter [player] gives cumulative per-packet-class counts.
+# 3. Apply ops/network-tuning/* into the server's run/ dir (see ops/network-tuning/README.md),
+#    restart, and re-measure. Expect idle < 20 KB/s, walking 150-300 KB/s.
+# Full diagnosis: ../issues/network-bandwidth-optimization-guide.md

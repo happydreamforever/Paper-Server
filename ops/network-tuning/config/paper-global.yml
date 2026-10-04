@@ -1,0 +1,15 @@
+# Partial paper-global.yml — chunk-stream and compression tuning
+# (ops/network-tuning/README.md). Merge into run/config/paper-global.yml;
+# Paper regenerates missing keys and bumps the config version itself.
+
+chunk-loading-basic:
+  # Default 75.0 chunks/s x ~50 KB/chunk ~= 3.75 MB/s — exactly the observed ceiling.
+  player-max-chunk-send-rate: 25.0
+
+chunk-loading-advanced:
+  # Stop letting the client's requested render distance set the send radius.
+  auto-config-send-distance: false
+
+misc:
+  # Max deflate; mobile links are bandwidth-bound, spend the CPU.
+  compression-level: 9
