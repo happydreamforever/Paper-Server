@@ -8,6 +8,7 @@ import io.papermc.paper.configuration.constraint.Constraints;
 import java.io.IOException;
 import java.lang.reflect.Type;
 import java.nio.file.AccessDeniedException;
+import java.nio.file.FileSystemException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.HashMap;
@@ -109,13 +110,30 @@ public abstract class Configurations<G, W> {
     }
 
     private void trySaveFileNode(YamlConfigurationLoader loader, ConfigurationNode node, String filename) throws ConfigurateException {
-        try {
-            loader.save(node);
-        } catch (ConfigurateException ex) {
-            if (ex.getCause() instanceof AccessDeniedException) {
-                LOGGER.warn("Could not save {}: Paper could not persist the full set of configuration settings in the configuration file. Any setting missing from the configuration file will be set with its default value in memory. Admins should make sure to review the configuration documentation at https://docs.papermc.io/paper/configuration for more details.", filename, ex);
-            } else throw ex;
+        // LOCAL PATCH (2026-10-11): retry locked-file saves. Configurate's atomic save
+        // (.tmp -> target rename) fails with "being used by another process" when an AV
+        // scanner or indexer holds the freshly-written .tmp, which crashed world config
+        // creation at boot. Retry with a short backoff before giving up.
+        ConfigurateException failure = null;
+        for (int attempt = 0; attempt < 6; attempt++) {
+            try {
+                loader.save(node);
+                return;
+            } catch (ConfigurateException ex) {
+                failure = ex;
+                if (!(ex.getCause() instanceof FileSystemException)) throw ex;
+                LOGGER.warn("Could not save {} (file locked by another process), retrying {}/6", filename, attempt + 1);
+                try {
+                    Thread.sleep(500L * (attempt + 1));
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                    throw ex;
+                }
+            }
         }
+        if (failure.getCause() instanceof AccessDeniedException) {
+            LOGGER.warn("Could not save {}: Paper could not persist the full set of configuration settings in the configuration file. Any setting missing from the configuration file will be set with its default value in memory. Admins should make sure to review the configuration documentation at https://docs.papermc.io/paper/configuration for more details.", filename, failure);
+        } else throw failure;
     }
 
     protected G initializeGlobalConfiguration(final RegistryAccess registryAccess, final CheckedFunction<ConfigurationNode, G, SerializationException> creator) throws ConfigurateException {
