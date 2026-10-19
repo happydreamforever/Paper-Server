@@ -23,7 +23,9 @@ tasks.processResources {
         "apiversion" to "\"${rootProject.providers.gradleProperty("apiVersion").get()}\"",
     )
     inputs.properties(props)
-    filesMatching("paper-plugin.yml") {
+    // Classic bukkit plugin descriptor: paper-plugin.yml forbids YAML command
+    // declarations, which onEnable's getCommand("bytecounter") requires.
+    filesMatching("plugin.yml") {
         expand(props)
     }
 }

@@ -147,10 +147,11 @@ public final class ByteCounterPlugin extends JavaPlugin implements Listener, Tab
 
         if (reportInterval > 0 && !reporters.containsKey(player.getUniqueId())) {
             reporters.put(player.getUniqueId(), getServer().getScheduler().runTaskTimer(this, () -> {
-                double mbps = rateAndReset(c);
-                if (mbps > 0.001) {
-                    getLogger().info(String.format(Locale.ROOT, "[auto] %s: %.2f MB/s | %s",
-                        player.getName(), mbps, topClasses(c, topN)));
+                long bytes = rateAndReset(c);
+                if (bytes > 0) {
+                    // integer B/s: sub-KB/s tuning progress is invisible at %.2f MB/s
+                    getLogger().info(String.format(Locale.ROOT, "[auto] %s: %d B/s | %s",
+                        player.getName(), bytes / reportInterval, topClasses(c, topN, reportInterval)));
                 }
             }, 20L * reportInterval, 20L * reportInterval));
         }
@@ -180,16 +181,14 @@ public final class ByteCounterPlugin extends JavaPlugin implements Listener, Tab
 
     // ---- reporting ---------------------------------------------------------
 
-    /** Wire MB/s over the last interval, resetting the window. */
-    private double rateAndReset(Counters c) {
-        long now = System.nanoTime();
-        double sec = (now - c.stamp) / 1e9;
-        c.stamp = now;
-        return sec <= 0 ? 0.0 : c.wireBytes.sumThenReset() / sec / 1048576.0;
+    /** Wire bytes over the last interval, resetting the window. */
+    private long rateAndReset(Counters c) {
+        c.stamp = System.nanoTime();
+        return c.wireBytes.sumThenReset();
     }
 
-    /** Top packet classes by count, resetting each class counter as it is read. */
-    private String topClasses(Counters c, int n) {
+    /** Top packet classes by per-second rate, resetting each class counter as it is read. */
+    private String topClasses(Counters c, int n, int intervalSeconds) {
         List<Map.Entry<String, Long>> entries = new ArrayList<>();
         for (Map.Entry<String, LongAdder> e : c.packets.entrySet()) {
             long v = e.getValue().sumThenReset();
@@ -198,9 +197,10 @@ public final class ByteCounterPlugin extends JavaPlugin implements Listener, Tab
             }
         }
         entries.sort((a, b) -> Long.compare(b.getValue(), a.getValue()));
+        double sec = intervalSeconds;
         return entries.stream()
             .limit(n)
-            .map(e -> e.getKey() + " x" + e.getValue())
+            .map(e -> String.format(Locale.ROOT, "%s %.1f/s", e.getKey(), e.getValue() / sec))
             .collect(Collectors.joining(", "));
     }
 
@@ -226,8 +226,8 @@ public final class ByteCounterPlugin extends JavaPlugin implements Listener, Tab
             return true;
         }
         double sec = (System.nanoTime() - c.stamp) / 1e9;
-        double avg = sec <= 0 ? 0.0 : c.wireBytes.sum() / sec / 1048576.0;
-        sender.sendMessage(String.format(Locale.ROOT, "%s: %.2f MB/s avg since attach (%.0fs), lifetime packets:",
+        long avg = sec <= 0 ? 0L : (long) (c.wireBytes.sum() / sec);
+        sender.sendMessage(String.format(Locale.ROOT, "%s: %d B/s avg since attach (%.0fs), lifetime packets:",
             target.getName(), avg, sec));
         List<Map.Entry<String, Long>> entries = new ArrayList<>();
         for (Map.Entry<String, LongAdder> e : c.packets.entrySet()) {
