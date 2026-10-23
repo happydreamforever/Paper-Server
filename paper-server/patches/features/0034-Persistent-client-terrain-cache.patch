@@ -1,0 +1,48 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Solecraft <build@solecraft.invalid>
+Date: Thu, 22 Oct 2026 01:00:00 +0000
+Subject: [PATCH] Negotiate persistent client terrain caching
+
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index b8a4b4c..9efd90c 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -58,6 +58,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     public @Nullable String playerBrand;
+     public final java.util.Set<String> pluginMessagerChannels;
+     // Paper end - retain certain values
++    public final SolecraftChunkCache solecraftChunkCache = new SolecraftChunkCache(this);
+ 
+     public ServerCommonPacketListenerImpl(MinecraftServer server, Connection connection, CommonListenerCookie cookie) {
+         this.server = server;
+@@ -88,6 +89,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+ 
+     @Override
+     public void onDisconnect(DisconnectionDetails details) {
++        this.solecraftChunkCache.close();
+         if (this.isSingleplayerOwner()) {
+             LOGGER.info("Stopping singleplayer server as player logged out");
+             this.server.halt(false);
+@@ -159,6 +161,10 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+ 
+         final net.minecraft.resources.Identifier identifier = packet.payload().type().id();
+         final byte[] data = discardedPayload.data();
++        if (SolecraftChunkCache.CHANNEL.equals(identifier)) {
++            this.solecraftChunkCache.receive(data);
++            return;
++        }
+         try {
+             final boolean registerChannel = CUSTOM_REGISTER.equals(identifier);
+             if (registerChannel || CUSTOM_UNREGISTER.equals(identifier)) {
+@@ -326,7 +332,10 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+         boolean flag = !this.suspendFlushingOnServerThread || !this.server.isSameThread();
+ 
+         try {
+-            this.connection.send(packet, sendListener, flag);
++            Packet<?> outgoing = packet instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket chunk
++                ? this.solecraftChunkCache.transform(chunk) : packet;
++            this.connection.send(outgoing, sendListener, flag);
++            this.solecraftChunkCache.afterSend(packet);
+         } catch (Throwable var7) {
+             CrashReport crashReport = CrashReport.forThrowable(var7, "Sending packet");
+             CrashReportCategory crashReportCategory = crashReport.addCategory("Packet being sent");

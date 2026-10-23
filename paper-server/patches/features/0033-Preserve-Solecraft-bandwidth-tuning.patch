@@ -1,0 +1,126 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Solecraft <build@solecraft.invalid>
+Date: Thu, 22 Oct 2026 01:00:00 +0000
+Subject: [PATCH] Preserve Solecraft bandwidth tuning in generated sources
+
+diff --git a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+index 19547e2..a628c66 100644
+--- a/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
++++ b/net/minecraft/network/protocol/game/ClientboundLevelChunkPacketData.java
+@@ -48,10 +48,17 @@ public class ClientboundLevelChunkPacketData {
+     }
+     public ClientboundLevelChunkPacketData(LevelChunk levelChunk, io.papermc.paper.antixray.ChunkPacketInfo<net.minecraft.world.level.block.state.BlockState> chunkPacketInfo) {
+         // Paper end - Anti-Xray - Add chunk packet info
+-        this.heightmaps = levelChunk.getHeightmaps()
++        // Solecraft start - chunk cache: EnumMap so heightmaps serialize in stable
++        // enum-ordinal order, matching the client-side decode/re-encode byte-for-byte.
++        // Collectors.toMap yields a HashMap whose iteration order over enum keys is
++        // not even stable across JVM runs, which broke the chunk-cache body hash.
++        java.util.EnumMap<Heightmap.Types, long[]> solecraftHeightmaps = new java.util.EnumMap<>(Heightmap.Types.class);
++        levelChunk.getHeightmaps()
+             .stream()
+             .filter(entry1 -> entry1.getKey().sendToClient())
+-            .collect(Collectors.toMap(Entry::getKey, entry1 -> (long[])entry1.getValue().getRawData().clone()));
++            .forEach(entry1 -> solecraftHeightmaps.put(entry1.getKey(), entry1.getValue().getRawData().clone()));
++        this.heightmaps = solecraftHeightmaps;
++        // Solecraft end
+         this.buffer = new byte[calculateChunkSize(levelChunk)];
+         // Paper start - Anti-Xray - Add chunk packet info
+         if (chunkPacketInfo != null) {
+diff --git a/net/minecraft/server/MinecraftServer.java b/net/minecraft/server/MinecraftServer.java
+index ca2caac..e922a5f 100644
+--- a/net/minecraft/server/MinecraftServer.java
++++ b/net/minecraft/server/MinecraftServer.java
+@@ -1785,7 +1785,8 @@ public abstract class MinecraftServer extends ReentrantBlockableEventLoop<TickTa
+             long worldTime = level.getGameTime();
+             final ClientboundSetTimePacket worldPacket = new ClientboundSetTimePacket(worldTime, dayTime, doDaylight);
+             for (Player entityhuman : level.players()) {
+-                if (!(entityhuman instanceof ServerPlayer) || (tickCount + entityhuman.getId()) % 20 != 0) {
++                // Solecraft - bandwidth: time sync once per 5s instead of 1s (try_29/bandwidth-20kb-to-2kb.md B1; doDaylightCycle=false makes this safe)
++                if (!(entityhuman instanceof ServerPlayer) || (tickCount + entityhuman.getId()) % 100 != 0) {
+                     continue;
+                 }
+                 ServerPlayer entityplayer = (ServerPlayer) entityhuman;
+diff --git a/net/minecraft/server/level/ServerEntity.java b/net/minecraft/server/level/ServerEntity.java
+index 3a817c9..f342d5d 100644
+--- a/net/minecraft/server/level/ServerEntity.java
++++ b/net/minecraft/server/level/ServerEntity.java
+@@ -51,6 +51,13 @@ public class ServerEntity {
+     private static final Logger LOGGER = LogUtils.getLogger();
+     private static final int TOLERANCE_LEVEL_ROTATION = 1;
+     private static final double TOLERANCE_LEVEL_POSITION = 7.6293945E-6F;
++    // Solecraft start - bandwidth tuning (final_errors/try_29/bandwidth-20kb-to-2kb.md)
++    // §4: halve the entity sync rate, staggered by entity id so wakes spread across ticks.
++    // B2: 1/16-block movement deadband - idle-but-ticking mobs stop emitting micro-jitter
++    // Pos packets; the 60-tick absolute keepalive below still bounds any drift.
++    private static final int SYNC_DIVISOR = 2;
++    private static final double MOVEMENT_DEADBAND_SQR = (1.0D / 16.0D) * (1.0D / 16.0D);
++    // Solecraft end
+     public static final int FORCED_POS_UPDATE_PERIOD = 60;
+     private static final int FORCED_TELEPORT_PERIOD = 400;
+     private final ServerLevel level;
+@@ -136,7 +143,11 @@ public class ServerEntity {
+             this.sendDirtyEntityData();
+         }
+ 
+-        if (this.forceStateResync || this.tickCount % this.updateInterval == 0 || this.entity.needsSync || this.entity.getEntityData().isDirty()) { // Paper - fix desync when a player is added to the tracker
++        // Solecraft start - bandwidth §4: sync gate at updateInterval * SYNC_DIVISOR, phase-staggered
++        int syncPeriod = this.updateInterval * SYNC_DIVISOR;
++        int syncPhase = Math.floorMod(this.entity.getId(), syncPeriod);
++        if (this.forceStateResync || this.tickCount % syncPeriod == syncPhase || this.entity.needsSync || this.entity.getEntityData().isDirty()) { // Paper - fix desync when a player is added to the tracker
++        // Solecraft end
+             byte b = Mth.packDegrees(this.entity.getYRot());
+             byte b1 = Mth.packDegrees(this.entity.getXRot());
+             boolean flag = Math.abs(b - this.lastSentYRot) >= 1 || Math.abs(b1 - this.lastSentXRot) >= 1;
+@@ -161,7 +172,7 @@ public class ServerEntity {
+                 double vec3_dx = vec3.x - base.x;
+                 double vec3_dy = vec3.y - base.y;
+                 double vec3_dz = vec3.z - base.z;
+-                boolean flag1 = (vec3_dx * vec3_dx + vec3_dy * vec3_dy + vec3_dz * vec3_dz) >= 7.62939453125E-6D;
++                boolean flag1 = (vec3_dx * vec3_dx + vec3_dy * vec3_dy + vec3_dz * vec3_dz) >= MOVEMENT_DEADBAND_SQR; // Solecraft - bandwidth B2
+                 // Paper end - reduce allocation of Vec3D here
+                 Packet<ClientGamePacketListener> packet = null;
+                 boolean flag2 = flag1 || this.tickCount % 60 == 0;
+@@ -195,7 +206,13 @@ public class ServerEntity {
+                     flag4 = true;
+                 }
+ 
+-                if (this.entity.needsSync || this.trackDelta || this.entity instanceof LivingEntity && ((LivingEntity)this.entity).isFallFlying()) {
++                // Solecraft start - bandwidth B4: mob velocity is cosmetic on the client (it lerps
++                // positions); keep motion packets for players, projectiles and non-living physics only.
++                boolean solecraftSendMotion = !(this.entity instanceof LivingEntity)
++                    || this.entity instanceof ServerPlayer
++                    || this.entity instanceof AbstractHurtingProjectile;
++                if (solecraftSendMotion && (this.entity.needsSync || this.trackDelta || this.entity instanceof LivingEntity && ((LivingEntity)this.entity).isFallFlying())) {
++                // Solecraft end
+                     Vec3 deltaMovement = this.entity.getDeltaMovement();
+                     double d = deltaMovement.distanceToSqr(this.lastSentMovement);
+                     if (d > 1.0E-7 || d > 0.0 && deltaMovement.lengthSqr() == 0.0) {
+@@ -234,7 +251,7 @@ public class ServerEntity {
+             }
+ 
+             byte b2 = Mth.packDegrees(this.entity.getYHeadRot());
+-            if (Math.abs(b2 - this.lastSentYHeadRot) >= 1) {
++            if (Math.abs(b2 - this.lastSentYHeadRot) >= 1 && this.anyTrackerWithin(16.0D)) { // Solecraft - bandwidth B3: distant watchers don't need head yaw
+                 this.synchronizer.sendToTrackingPlayers(new ClientboundRotateHeadPacket(this.entity, b2));
+                 this.lastSentYHeadRot = b2;
+             }
+@@ -269,6 +286,18 @@ public class ServerEntity {
+         }
+     }
+ 
++    // Solecraft start - bandwidth B3: is any tracking player within the given distance?
++    private boolean anyTrackerWithin(double blocks) {
++        double maxDistSqr = blocks * blocks;
++        for (net.minecraft.server.network.ServerPlayerConnection connection : this.trackedPlayers) {
++            if (connection.getPlayer().distanceToSqr(this.entity) <= maxDistSqr) {
++                return true;
++            }
++        }
++        return false;
++    }
++    // Solecraft end
++
+     private void handleMinecartPosRot(NewMinecartBehavior behavior, byte yRot, byte xRot, boolean dirty) {
+         this.sendDirtyEntityData();
+         if (behavior.lerpSteps.isEmpty()) {

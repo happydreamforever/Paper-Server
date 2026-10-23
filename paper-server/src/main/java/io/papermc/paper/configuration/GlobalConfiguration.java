@@ -211,6 +211,7 @@ public class GlobalConfiguration extends ConfigurationPart {
 
     public class Logging extends ConfigurationPart {
         public boolean deobfuscateStacktraces = true;
+        public net.solecraft.logging.PlayerActionLogConfig playerActions;
     }
 
     public Scoreboards scoreboards;

@@ -73,6 +73,8 @@ class PaperEventManager {
                 }
             }
         }
+        // Observe the final plugin decision without changing or registering a plugin listener.
+        net.solecraft.logging.PlayerActionLogger.observe(event);
     }
 
     public void registerEvents(@NotNull Listener listener, @NotNull Plugin plugin) {

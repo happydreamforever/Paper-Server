@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Solecraft <build@solecraft.invalid>
+Date: Thu, 22 Oct 2026 02:00:00 +0000
+Subject: [PATCH] Integrate version-gated NEB transport with Paper
+
+diff --git a/net/minecraft/network/PacketDecoder.java b/net/minecraft/network/PacketDecoder.java
+index 7675a7d..d289a82 100644
+--- a/net/minecraft/network/PacketDecoder.java
++++ b/net/minecraft/network/PacketDecoder.java
+@@ -19,6 +19,8 @@ public class PacketDecoder<T extends PacketListener> extends ByteToMessageDecode
+         this.protocolInfo = protocolInfo;
+     }
+ 
++    public ProtocolInfo<T> nebProtocolInfo() { return this.protocolInfo; }
++
+     @Override
+     protected void decode(ChannelHandlerContext ctx, ByteBuf in, List<Object> out) throws Exception {
+         int i = in.readableBytes();
+diff --git a/net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket.java b/net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket.java
+index e08a019..ada7c7a 100644
+--- a/net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket.java
++++ b/net/minecraft/network/protocol/common/ServerboundCustomPayloadPacket.java
+@@ -13,7 +13,7 @@ import net.minecraft.util.Util;
+ public record ServerboundCustomPayloadPacket(CustomPacketPayload payload) implements Packet<ServerCommonPacketListener> {
+     private static final int MAX_PAYLOAD_SIZE = 32767;
+     public static final StreamCodec<FriendlyByteBuf, ServerboundCustomPayloadPacket> STREAM_CODEC = CustomPacketPayload.<FriendlyByteBuf>codec(
+-            id -> DiscardedPayload.codec(id, 32767),
++            id -> DiscardedPayload.codec(id, id.toString().equals("neb:packet_aggregation_packet") ? 1048576 : 32767),
+             java.util.Collections.emptyList() // CraftBukkit - treat all packets the same
+         )
+         .map(ServerboundCustomPayloadPacket::new, ServerboundCustomPayloadPacket::payload);
+diff --git a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+index 9efd90c..e508adf 100644
+--- a/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
++++ b/net/minecraft/server/network/ServerCommonPacketListenerImpl.java
+@@ -59,6 +59,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     public final java.util.Set<String> pluginMessagerChannels;
+     // Paper end - retain certain values
+     public final SolecraftChunkCache solecraftChunkCache = new SolecraftChunkCache(this);
++    public net.solecraft.neb.@Nullable NebPaperConnection nebConnection;
+ 
+     public ServerCommonPacketListenerImpl(MinecraftServer server, Connection connection, CommonListenerCookie cookie) {
+         this.server = server;
+@@ -90,6 +91,7 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+     @Override
+     public void onDisconnect(DisconnectionDetails details) {
+         this.solecraftChunkCache.close();
++        if (this.nebConnection != null) this.nebConnection.close();
+         if (this.isSingleplayerOwner()) {
+             LOGGER.info("Stopping singleplayer server as player logged out");
+             this.server.halt(false);
+@@ -335,6 +337,12 @@ public abstract class ServerCommonPacketListenerImpl implements ServerCommonPack
+             Packet<?> outgoing = packet instanceof net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket chunk
+                 ? this.solecraftChunkCache.transform(chunk) : packet;
+             this.connection.send(outgoing, sendListener, flag);
++            if (packet instanceof net.minecraft.network.protocol.game.ClientboundLoginPacket && this instanceof ServerGamePacketListenerImpl game) {
++                this.nebConnection = net.solecraft.neb.NebPaperConnection.install(game);
++            } else if (packet instanceof net.minecraft.network.protocol.game.ClientboundRespawnPacket respawn && this.nebConnection != null) {
++                net.minecraft.server.level.ServerLevel next = this.server.getLevel(respawn.commonPlayerSpawnInfo().dimension());
++                if (next != null) this.nebConnection.changeWorld(next);
++            }
+             this.solecraftChunkCache.afterSend(packet);
+         } catch (Throwable var7) {
+             CrashReport crashReport = CrashReport.forThrowable(var7, "Sending packet");
