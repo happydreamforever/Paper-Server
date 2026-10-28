@@ -1,0 +1,46 @@
+# Plain Unicode text works without an APK change or resource pack.
+enabled: true
+default-icon: star
+
+display:
+  # Blocks above the top of the player's current pose (standing, crouching, etc.).
+  height-above-head: 0.6
+  scale: 1.0
+  # Moving players: at most four position updates/second at the default of 5 ticks.
+  # The plugin does not repeat position writes for stationary players.
+  # Normal server entity resynchronization packets may still occur.
+  update-interval-ticks: 5
+  movement-threshold: 0.02
+  # Blocks. Also bounded by server entity tracking and the client's render settings.
+  view-distance: 32.0
+  show-to-self: true
+  hide-when-sneaking: true
+  hide-when-invisible: true
+  hide-in-spectator: true
+  shadow: true
+  see-through: false
+
+# IDs must contain only lowercase letters, numbers, underscores and hyphens.
+# text is literal text, not MiniMessage. Keep it short (1-16 code points).
+# Some emoji are absent from Minecraft's built-in font. Use the optional bitmap
+# resource pack for guaranteed image glyphs; see head-icons/resource-pack/README.md.
+icons:
+  star:
+    text: "★"
+    color: "#ffcc33"
+  heart:
+    text: "❤"
+    color: "#ff5577"
+  smile:
+    text: "☺"
+    color: "#ffff55"
+  vip:
+    text: "VIP"
+    color: "#55ffff"
+    # Optional permission required to select this icon. OPs have it by default.
+    permission: headicons.icon.vip
+  # Custom image example, after enabling the optional resource pack on clients:
+  # custom-heart:
+  #   text: "\uE000"
+  #   font: solecraft:head_icons
+  #   color: "#ffffff"

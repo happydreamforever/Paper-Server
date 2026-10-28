@@ -6,6 +6,9 @@ Paper [![Paper Build Status](https://img.shields.io/github/actions/workflow/stat
 
 The most widely used, high-performance Minecraft server that aims to fix gameplay and mechanics inconsistencies.
 
+This fork's `feature/player-head-icons` branch includes the [SolecraftHeadIcons plugin](head-icons/README.md),
+with Windows PowerShell build/install instructions, player commands, persistent choices and optional custom image icons.
+
 
 **Support and Project Discussion:**
 - [Our forums](https://forums.papermc.io/) or [Discord](https://discord.gg/papermc)

@@ -1,0 +1,18 @@
+name: SolecraftHeadIcons
+version: '${version}'
+main: net.solecraft.headicons.HeadIconsPlugin
+api-version: '1.21.11'
+description: Configurable persistent player head icons using native text displays.
+author: Solecraft
+commands:
+  headicon:
+    description: Choose a head icon, or manage player icons.
+    aliases: [headicons]
+    usage: /headicon <list|icon|off|reset|status|set|reload>
+permissions:
+  headicons.use:
+    description: Choose, reset or disable your own head icon.
+    default: true
+  headicons.admin:
+    description: Set other players' head icons and reload the configuration.
+    default: op

@@ -32,7 +32,7 @@ if (!file(".git").exists()) {
 
 rootProject.name = "paper"
 
-for (name in listOf("paper-api", "paper-server")) {
+for (name in listOf("paper-api", "paper-server", "head-icons")) {
     include(name)
     file(name).mkdirs()
 }
