@@ -1,0 +1,5 @@
+name: SolecraftNetworkLogging
+version: '1.0.0'
+main: net.solecraft.networklog.NetworkLogPlugin
+api-version: '1.21.11'
+description: Session-based bidirectional framed game traffic diagnostics
