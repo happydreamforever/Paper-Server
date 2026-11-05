@@ -1,0 +1,90 @@
+# SolecraftNetworkCompression
+
+One Paper 1.21.11 plugin owns NEB negotiation, Zstd transport, packet batching,
+persistent terrain-cache references/recovery, and game-traffic diagnostics. It pairs
+with the Amethyst `amethyst-neb.jar` client on `feature/network-compression`.
+See [the full setup guide](../docs/NETWORK_COMPRESSION_SETUP.md).
+
+## Build and install
+
+JDK 21 is required. In PowerShell at the server repository root:
+
+```powershell
+.\gradlew.bat applyPatches --no-daemon --no-configuration-cache
+.\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
+```
+
+On Linux replace `.\gradlew.bat` with `bash gradlew`. Patching and compilation must
+be separate invocations. This module compiles against the checkout's mapped server
+classes, so its build also compiles Paper. It does not require the old NEB core patches.
+
+Install `build/libs/solecraft-network-compression-1.0.0.jar` from this module into
+your stopped server's `plugins` folder, then restart. Paper resolves Zstd JNI 1.5.7-6
+through the plugin descriptor's library dependency on first start. No Paper/API classes
+are bundled in the plugin. Keep only one installed copy. The matching client mod,
+Fabric API and Android natives are automatically bundled by the Amethyst APK build.
+
+This is version-specific internal integration, not an API-only plugin. A failed native
+probe or incompatible Minecraft version disables custom transport and logs the reason.
+An already-installed core `solecraft-neb` handler is left in control; a second handler
+is not installed. Adapter classes use the plugin's own package to avoid core class collisions.
+Remove the old standalone wire logger and ByteCounter for a single diagnostic owner.
+If SolecraftNetworkLogging is still active, the plugin retains that existing wire logger
+and logs this decision. Head icons and unrelated gameplay plugins remain separate.
+
+## Options and command
+
+Generated configuration: `plugins/SolecraftNetworkCompression/config.yml`.
+
+- `transport.enabled`: enable negotiation for new connections.
+- `transport.batch-wait-ms`: batch delay, bounded by the adapter.
+- `diagnostics.enabled`: transport/cache JSON events.
+- `diagnostics.summary-interval-seconds`: periodic summary interval, bounded to 1–60 seconds.
+- `diagnostics.chunk-details`: optional rate-limited individual full/reference events.
+- `logging.enabled`: complete framed game TX/RX logging after join.
+
+Restart after changing settings. `/networkcompression status` requires
+`solecraft.networkcompression.admin` (OP by default). It reports availability,
+active/pending connections and whether this plugin owns the wire logger.
+Disabling an activated stateful adapter disconnects that connection; reconnecting is
+required to start a fresh stream. Do not hot-swap compression modes midstream.
+
+## Logs and interpretation
+
+Both record streams are in `logs/latest.log` and share `channel_id` for correlation:
+
+- `[network-log]`: player/session identifiers, UTC time, cumulative and interval TX/RX
+  bytes, actual interval duration and TX/RX/combined B/s. Includes ordinary packets,
+  custom wrappers and frame lengths after attachment. Counts attempted writes rather
+  than acknowledgements. Excludes pre-join login/configuration, TCP/IP retransmissions
+  and resource-pack HTTP traffic. `neb_handler_present` is not successful negotiation.
+- `[player-network]`: offer, handshake acceptance/rejection, activation, cache inventory,
+  reference/full/miss counters, recovery outcomes, aggregate-body bytes, avoided raw
+  chunk-body bytes, periodic summaries, errors and close. Aggregate-body and avoided-body
+  values must not be presented as total wire bandwidth.
+
+Keep complete startup and session logs. On the client, `[neb-client]` records in
+`latestlog.txt` report negotiation, aggregate-body and cache outcomes with their scope.
+Start with one cold join, an app relaunch/warm rejoin, then 60 seconds standing still
+and 60 seconds walking a fixed route. Keep world/view distance/player count constant.
+Verify current terrain after editing a block and switching worlds. Live LDPlayer
+rendering/native/performance checks remain necessary after JVM tests.
+
+## Protocol and limits
+
+Wire channels and protocol-1 handshake remain compatible with the existing client.
+The updated client bounds C2S aggregate raw bytes to 16 KiB before Zstd so ordinary
+Paper custom-payload limits are respected. Oversized original packets use their normal
+path. Ordinary clients never activate NEB. Compression history is per connection and
+direction; malformed active frames close cleanly instead of silently changing codecs.
+
+The client cache stores exact received terrain/light bytes, avoiding dependencies on
+server heightmap-map serialization order. Cache identity/digests and bounded recovery
+remain compatible with existing NEB caches. Legacy standalone cache files are retained
+for rollback, not imported or run simultaneously.
+
+Vanilla heightmap map ordering may change across server JVM restarts. This can cause
+safe full refreshes even when terrain is unchanged; persisted files do not guarantee
+cross-restart hits. Compare warm rejoins against the same running server first.
+
+GPL-3.0 NEB provenance/license are included under `src/main/resources/META-INF`.

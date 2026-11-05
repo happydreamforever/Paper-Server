@@ -1,0 +1,6 @@
+NEB 1.21.11 Paper plugin adapter
+GPL-3.0. Source derived from Conflux-Union/NotEnoughBandwidth, branch 1.21.11,
+commit 92edd82f24ec96ca1378c980538b8f6a94f820e3.
+Paper adapter reused from happydreamforever/Paper-Server feature/neb-integration
+commit bbaad6ac6c4202ad05623703c178d287ab8783d8 and adapted into a standalone plugin.
+The matching client source is maintained under Amethyst-Android/docs/neb-mod.

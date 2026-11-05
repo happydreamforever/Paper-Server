@@ -1,0 +1,9 @@
+transport:
+  enabled: true
+  batch-wait-ms: 20
+diagnostics:
+  enabled: true
+  summary-interval-seconds: 10
+  chunk-details: false
+logging:
+  enabled: true

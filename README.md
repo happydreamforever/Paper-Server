@@ -6,6 +6,9 @@ Paper [![Paper Build Status](https://img.shields.io/github/actions/workflow/stat
 
 The most widely used, high-performance Minecraft server that aims to fix gameplay and mechanics inconsistencies.
 
+For this fork's consolidated network mod/plugin, see the
+[network compression setup guide](docs/NETWORK_COMPRESSION_SETUP.md).
+
 This fork's `feature/player-head-icons` branch includes the [SolecraftHeadIcons plugin](head-icons/README.md),
 with Windows PowerShell build/install instructions, player commands, persistent choices and optional custom image icons.
 

@@ -1,5 +1,9 @@
 # Network traffic logging
 
+The consolidated [network compression plugin](../docs/NETWORK_COMPRESSION_SETUP.md)
+includes this measurement functionality. Install the consolidated plugin alone for
+new deployments; this separate module remains available for measurement-only use.
+
 Build with Java 21: `bash gradlew :network-logging:test :network-logging:jar --no-daemon --no-configuration-cache`.
 PowerShell: `.\gradlew.bat :network-logging:test :network-logging:jar --no-daemon --no-configuration-cache`.
 Install `network-logging/build/libs/network-logging-1.0.0.jar` into the running server's `plugins` folder and restart.

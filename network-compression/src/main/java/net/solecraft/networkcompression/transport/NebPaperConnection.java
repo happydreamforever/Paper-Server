@@ -1,0 +1,498 @@
+package net.solecraft.networkcompression.transport;
+
+import com.google.common.hash.BloomFilter;
+import com.google.common.hash.Funnels;
+import org.slf4j.LoggerFactory;
+import java.lang.reflect.Field;
+import com.google.gson.JsonObject;
+import io.netty.buffer.*;
+import io.netty.channel.*;
+import io.netty.handler.codec.DecoderException;
+import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.ClosedChannelException;
+import java.security.*;
+import java.util.*;
+import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import net.minecraft.network.*;
+import net.minecraft.network.protocol.Packet;
+import net.minecraft.network.protocol.common.*;
+import net.minecraft.network.protocol.common.custom.DiscardedPayload;
+import net.minecraft.network.protocol.game.*;
+import net.minecraft.resources.Identifier;
+import net.minecraft.server.level.ServerLevel;
+import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.solecraft.networkcompression.transport.wire.*;
+
+import org.slf4j.Logger;
+
+/** Event-loop-owned adapter for the pinned NEB 1.21.11 Fabric client. */
+public final class NebPaperConnection extends ChannelDuplexHandler {
+    private static final Logger LOGGER = LoggerFactory.getLogger(NebPaperConnection.class);
+    public static final String NAME = "solecraft-neb";
+    public static final String AGGREGATE = "neb:packet_aggregation_packet";
+    public static final String HELLO = "neb:paper_handshake";
+    public static final int MAX_C2S_RAW = 16 * 1024;
+    private static final Set<String> BARRIERS = Set.of("minecraft:login", "minecraft:respawn", "minecraft:disconnect",
+        "minecraft:start_configuration", "minecraft:transfer", "minecraft:keep_alive", "minecraft:chunk_batch_start",
+        "minecraft:chunk_batch_finished", "minecraft:player_position", "minecraft:player_chat", "minecraft:system_chat");
+    private record Outbound(String type, byte[] body, ChannelPromise promise) {}
+    private record Reference(ServerLevel world, long hash) {}
+    public record Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis) {
+        public Options {
+            summarySeconds = Math.max(1, Math.min(60, summarySeconds));
+            batchWaitMillis = Math.max(1, Math.min(50, batchWaitMillis));
+        }
+    }
+    private final Options options;
+    private final ServerGamePacketListenerImpl listener;
+    private final NebIndex index = new NebIndex();
+    private final Map<Integer, String> outboundTypes = new HashMap<>();
+    private final Map<String, Integer> inboundIds = new HashMap<>();
+    private final List<Outbound> pending = new ArrayList<>();
+    private final LinkedHashMap<Long, Reference> references = new LinkedHashMap<>();
+    private final LinkedHashSet<Long> suppressed = new LinkedHashSet<>();
+    private final String serverId;
+    private final long nonce = java.util.concurrent.ThreadLocalRandom.current().nextLong();
+    private volatile boolean enabled;
+    private boolean negotiated, reconfiguring, transitioning;
+    private volatile boolean closed;
+    private int pendingBytes;
+    private ChannelHandlerContext context;
+    private io.netty.util.concurrent.ScheduledFuture<?> flushTask;
+    private io.netty.util.concurrent.ScheduledFuture<?> logTask;
+    private NebCompression compression;
+    private BloomFilter<Long> bloom;
+    private ServerLevel world;
+    private long window = System.nanoTime(), receivedBytes;
+    private int requests, controls;
+    private long hits, full, misses, avoidedBytes, batches, aggregateRaw, aggregateBytes, inboundRaw, inboundBaked;
+    private long lastStats = System.nanoTime();
+    private final long[] statsSamples = new long[4];
+    private final long createdAt = System.nanoTime();
+    private long lastNetworkSummary = createdAt, detailWindow = createdAt, announcedHashes, omittedDetails;
+    private int detailRecords;
+    private boolean waitingNotice;
+    private final long[] summarySamples = new long[7];
+
+    private NebPaperConnection(ServerGamePacketListenerImpl listener, ServerLevel world, Options options) {
+        this.listener = listener; this.world = world; this.options = options;
+        this.serverId = "paper-neb-body-light-v1/" + world.getServer().overworld().getWorld().getUID();
+        GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> outboundTypes.put(id, type.id().toString()));
+        GameProtocols.SERVERBOUND_TEMPLATE.details().listPackets((type, id) -> inboundIds.put(type.id().toString(), id));
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options) {
+        if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
+        NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
+        Channel channel = listener.connection.channel;
+        channel.eventLoop().execute(() -> {
+            if (!channel.isActive()) return;
+            if (channel.pipeline().get(NAME) != null) {
+                LOGGER.warn("[neb-paper] {} adapter skipped: an existing handler owns {}", listener.player.getScoreboardName(), NAME);
+                handler.closed = true;
+                return;
+            }
+            channel.pipeline().addBefore("encoder", NAME, handler);
+            // Advertise accepted C2S channels to Fabric's ordinary networking API.
+            handler.sendPayload("minecraft:register", out -> out.writeBytes(String.join("\0", NebIndex.PAYLOADS).getBytes(java.nio.charset.StandardCharsets.UTF_8)));
+            handler.sendPayload(HELLO, out -> { out.writeVarInt(1); out.writeLong(handler.nonce); out.writeBoolean(false); out.writeUtf(handler.serverId, 128); });
+            handler.networkLog("neb_offer", true, out -> {
+                out.addProperty("protocol", 1); out.addProperty("cache_namespace", handler.serverId);
+            });
+        });
+        return handler;
+    }
+    public boolean isEnabled() { return enabled; }
+    public boolean isClosed() { return closed; }
+    private static final Field PROTOCOL_FIELD = protocolField();
+    private static Field protocolField() {
+        try {
+            Field field = PacketDecoder.class.getDeclaredField("protocolInfo");
+            field.setAccessible(true);
+            return field;
+        } catch (ReflectiveOperationException failure) {
+            throw new ExceptionInInitializerError(failure);
+        }
+    }
+    static ProtocolInfo<?> protocolInfo(PacketDecoder<?> decoder) {
+        try { return (ProtocolInfo<?>) PROTOCOL_FIELD.get(decoder); }
+        catch (IllegalAccessException failure) { throw new DecoderException("NEB protocol access unavailable", failure); }
+    }
+    public static void verifyCompatibility() {
+        if (PROTOCOL_FIELD.getType() != ProtocolInfo.class) throw new IllegalStateException("Unsupported 1.21.11 protocol decoder");
+    }
+    public void beginWorldChange() {
+        listener.connection.channel.eventLoop().execute(() -> {
+            transitioning = true; references.clear(); suppressed.clear();
+        });
+    }
+    public void changeWorld(ServerLevel next) {
+        listener.connection.channel.eventLoop().execute(() -> {
+            String previous = dimension(world); world = next; transitioning = false; references.clear(); suppressed.clear();
+            networkLog("neb_world_change", true, out -> out.addProperty("from_dimension", previous));
+        });
+    }
+    @Override public void handlerAdded(ChannelHandlerContext ctx) {
+        context = ctx;
+        logTask = ctx.executor().scheduleAtFixedRate(this::logTick, 1, 1, TimeUnit.SECONDS);
+    }
+
+    @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) throws Exception {
+        if (!(message instanceof ByteBuf source) || !enabled || reconfiguring) { ctx.write(message, promise); return; }
+        ByteBuf copy = source.duplicate();
+        String type;
+        try { type = outboundTypes.get(VarInt.read(copy)); }
+        catch (RuntimeException invalid) { flushPending(); ctx.write(message, promise); return; }
+        if (type == null || BARRIERS.contains(type)) {
+            flushPending();
+            if ("minecraft:respawn".equals(type)) {
+                transitioning = true; references.clear(); suppressed.clear();
+            }
+            if ("minecraft:start_configuration".equals(type)) reconfiguring = true;
+            ctx.write(message, promise); return;
+        }
+        if (type.equals("minecraft:forget_level_chunk") && copy.readableBytes() == 8) {
+            references.remove(copy.getLong(copy.readerIndex()));
+        }
+        if (type.equals("minecraft:custom_payload")) {
+            // Unknown plugin payload codecs belong to their plugins, so preserve their normal wrapper.
+            flushPending(); ctx.write(message, promise); return;
+        }
+        if (type.equals("minecraft:level_chunk_with_light")) {
+            if (tryReference(copy, promise)) { source.release(); return; }
+            full++;
+            if (options.chunkDetails() && copy.readableBytes() >= 8) {
+                int x = copy.getInt(copy.readerIndex()), z = copy.getInt(copy.readerIndex() + 4), bytes = copy.readableBytes();
+                networkLog("chunk_full", false, out -> {
+                    out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("body_bytes", bytes);
+                    out.addProperty("cache_filter_present", bloom != null);
+                });
+            }
+        }
+        int length = copy.readableBytes();
+        if (length > 256 * 1024) { flushPending(); ctx.write(message, promise); return; }
+        if (pendingBytes + length + 512 > 256 * 1024 || pending.size() >= 256) flushPending();
+        byte[] body = new byte[length]; copy.readBytes(body); source.release();
+        pending.add(new Outbound(type, body, promise)); pendingBytes += length + 8;
+        if (flushTask == null) flushTask = ctx.executor().schedule(() -> {
+            flushTask = null;
+            try { flushPending(); ctx.flush(); } catch (RuntimeException failure) { fail(failure); }
+        }, options.batchWaitMillis(), TimeUnit.MILLISECONDS);
+    }
+    private boolean tryReference(ByteBuf packetBody, ChannelPromise promise) {
+        if (transitioning || bloom == null || packetBody.readableBytes() <= 8) return false;
+        int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
+        byte[] snapshot = new byte[packetBody.readableBytes() - 8]; packetBody.getBytes(start + 8, snapshot);
+        long hash = snapshotHash(snapshot);
+        if (suppressed.contains(hash) || !bloom.mightContain(hash)) return false;
+        long position = ((long) z << 32) | (x & 0xffffffffL);
+        if (references.size() >= 4096 && !references.containsKey(position)) return false;
+        references.put(position, new Reference(world, hash));
+        flushPending();
+        writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
+        hits++; avoidedBytes += snapshot.length;
+        if (options.chunkDetails()) networkLog("chunk_reference", false, out -> {
+            out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
+            out.addProperty("avoided_body_bytes", snapshot.length);
+        });
+        if (hits == 1 || hits % 100 == 0) LOGGER.info("[neb-paper] {} refs={} full={} misses={} avoided-body-bytes={}",
+            listener.player.getScoreboardName(), hits, full, misses, avoidedBytes);
+        return true;
+    }
+    public static long snapshotHash(byte[] bytes) {
+        try { return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes)).getLong(); }
+        catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+    private void flushPending() {
+        if (flushTask != null) { flushTask.cancel(false); flushTask = null; }
+        if (pending.isEmpty()) return;
+        List<Outbound> batch = new ArrayList<>(pending); pending.clear(); pendingBytes = 0;
+        FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            for (Outbound frame : batch) { index.write(raw, frame.type()); raw.writeVarInt(frame.body().length); raw.writeBytes(frame.body()); }
+            byte[] bytes = new byte[raw.readableBytes()]; raw.readBytes(bytes);
+            byte[] encoded = bytes.length >= 32 ? compression.compress(bytes) : bytes;
+            ChannelPromise combined = context.newPromise();
+            combined.addListener(result -> {
+                for (Outbound frame : batch) {
+                    if (result.isSuccess()) frame.promise().trySuccess(); else frame.promise().tryFailure(result.cause());
+                }
+            });
+            writePayloadDirect(AGGREGATE, out -> {
+                out.writeBoolean(bytes.length >= 32);
+                if (bytes.length >= 32) out.writeVarInt(bytes.length);
+                out.writeBytes(encoded);
+            }, combined, true);
+            batches++; aggregateRaw += bytes.length; aggregateBytes += encoded.length;
+        } catch (RuntimeException failure) {
+            batch.forEach(frame -> frame.promise().tryFailure(failure)); fail(failure);
+        } finally { raw.release(); }
+    }
+    @Override public void channelRead(ChannelHandlerContext ctx, Object message) throws Exception {
+        if (message instanceof ServerboundConfigurationAcknowledgedPacket) {
+            // A fresh game listener and PlayerJoinEvent follow configuration. Retire
+            // this stream so the next login can negotiate independent Zstd contexts.
+            enabled = false;
+            flushPending();
+            cleanup();
+            ctx.fireChannelRead(message);
+            if (ctx.pipeline().get(NAME) == this) ctx.pipeline().remove(this);
+            return;
+        }
+        if (!(message instanceof ServerboundCustomPayloadPacket packet) || !(packet.payload() instanceof DiscardedPayload payload)
+            || !payload.type().id().getNamespace().equals("neb")) { ctx.fireChannelRead(message); return; }
+        String type = payload.type().id().toString();
+        FriendlyByteBuf data = new FriendlyByteBuf(Unpooled.wrappedBuffer(payload.data()));
+        try {
+            long now = System.nanoTime();
+            if (now - window >= 1_000_000_000L) { window = now; controls = 0; requests = 0; receivedBytes = 0; }
+            if (++controls > 1024 || (receivedBytes += data.readableBytes()) > 4 * 1024 * 1024L) throw new DecoderException("NEB input budget exceeded");
+            if (type.equals(HELLO)) {
+                if (negotiated) return;
+                int version = data.readVarInt();
+                if (version != 1) {
+                    networkLog("neb_handshake_rejected", false, out -> { out.addProperty("reason", "incompatible_version"); out.addProperty("version", version); });
+                    return;
+                }
+                if (data.readLong() != nonce || !data.readBoolean() || data.isReadable()) {
+                    networkLog("neb_handshake_rejected", false, out -> out.addProperty("reason", "invalid_reply")); return;
+                }
+                compression = new NebCompression(); negotiated = true;
+                networkLog("neb_handshake_accepted", true, out -> out.addProperty("awaiting", "manifest_and_ack"));
+                sendPayload("neb:dictionary_sync", out -> out.writeVarInt(0));
+                sendPayload("neb:index_sync", out -> {
+                    out.writeVarInt(NebIndex.PAYLOADS.size());
+                    for (String channel : NebIndex.PAYLOADS) out.writeIdentifier(Identifier.parse(channel));
+                    out.writeUtf(serverId);
+                });
+            } else if (negotiated && type.equals("neb:ack")) {
+                requireEnd(data); boolean wasEnabled = enabled; enabled = true;
+                if (!wasEnabled) {
+                    LOGGER.info("[neb-paper] {} enabled NEB 1.21.11 batching, Zstd and persistent chunk cache", listener.player.getScoreboardName());
+                    networkLog("neb_enabled", true, out -> {
+                        out.addProperty("cache_filter_present", bloom != null); out.addProperty("compression", "zstd"); out.addProperty("batch_wait_ms", options.batchWaitMillis());
+                    });
+                }
+            } else if (negotiated && type.equals("neb:chunk_cache_manifest")) {
+                int size = data.readVarInt();
+                if (size < 6 || size > 24576 || size != data.readableBytes()) throw new DecoderException("Invalid NEB manifest size");
+                byte[] bytes = new byte[size]; data.readBytes(bytes); bloom = readBloom(bytes);
+                networkLog("cache_manifest", false, out -> {
+                    out.addProperty("filter_bytes", size); out.addProperty("estimated_false_positive_probability", bloom.expectedFpp());
+                });
+            } else if (enabled && type.equals("neb:chunk_cache_update")) {
+                int count = data.readVarInt();
+                if (count < 0 || count > 128 || data.readableBytes() != count * 8) throw new DecoderException("Invalid cache update batch");
+                if (bloom == null) bloom = BloomFilter.create(Funnels.longFunnel(), 16384, .01);
+                for (int i = 0; i < count; i++) bloom.put(data.readLong());
+                announcedHashes += count;
+            } else if (enabled && type.equals(AGGREGATE)) {
+                decodeAggregate(data);
+            } else if (enabled && type.equals("neb:chunk_request")) {
+                if (++requests > 256) throw new DecoderException("NEB cache miss budget exceeded");
+                int x = data.readInt(), z = data.readInt(); requireEnd(data); recover(x, z);
+            } else if (enabled && type.equals("neb:stat_query")) {
+                requireEnd(data); if (now - lastStats > 500_000_000L) { sendStats(now); lastStats = now; }
+            }
+        } catch (IOException | RuntimeException | LinkageError failure) { fail(failure); }
+        finally { data.release(); }
+    }
+    public static BloomFilter<Long> readBloom(byte[] bytes) throws IOException {
+        if (bytes.length < 6 || bytes.length > 24576) throw new IOException("Invalid Bloom filter size");
+        DataInputStream header = new DataInputStream(new ByteArrayInputStream(bytes));
+        int strategy = header.readUnsignedByte(), functions = header.readUnsignedByte(), longs = header.readInt();
+        if (strategy > 1 || functions < 1 || functions > 16 || longs < 1 || longs > 3071 || bytes.length != 6 + longs * 8)
+            throw new IOException("Invalid Bloom filter header");
+        return BloomFilter.readFrom(new ByteArrayInputStream(bytes), Funnels.longFunnel());
+    }
+    private void decodeAggregate(FriendlyByteBuf data) {
+        int baked = data.readableBytes();
+        boolean compressed = data.readBoolean();
+        int length = compressed ? data.readVarInt() : data.readableBytes();
+        if (length < 1 || length > MAX_C2S_RAW) throw new DecoderException("NEB C2S raw frame exceeds 16 KiB");
+        byte[] bytes = new byte[data.readableBytes()]; data.readBytes(bytes);
+        byte[] body = compressed ? compression.decompress(bytes, length) : bytes;
+        inboundRaw += body.length; inboundBaked += baked;
+        FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.wrappedBuffer(body));
+        try {
+            int count = 0;
+            List<Packet<?>> packets = new ArrayList<>();
+            while (raw.isReadable()) {
+                if (++count > 512) throw new DecoderException("Too many NEB sub-packets");
+                String type = index.read(raw); int size = raw.readVarInt();
+                if (size < 0 || size > raw.readableBytes()) throw new DecoderException("Truncated NEB sub-packet");
+                if (type.startsWith("neb:")) throw new DecoderException("Nested NEB control message");
+                FriendlyByteBuf framed = new FriendlyByteBuf(Unpooled.buffer(size + 512));
+                try {
+                    if (inboundIds.containsKey(type)) framed.writeVarInt(inboundIds.get(type));
+                    else { framed.writeVarInt(inboundIds.get("minecraft:custom_payload")); framed.writeIdentifier(Identifier.parse(type)); }
+                    framed.writeBytes(raw, size);
+                    PacketDecoder<?> decoder = listener.connection.channel.pipeline().get(PacketDecoder.class);
+                    if (decoder == null) throw new DecoderException("NEB inbound decoder unavailable");
+                    Packet<?> packet = protocolInfo(decoder).codec().decode(framed);
+                    requireEnd(framed);
+                    if (packet.isTerminal()) throw new DecoderException("Terminal packets must use their normal frame");
+                    packets.add(packet);
+                } finally { framed.release(); }
+            }
+            for (Packet<?> packet : packets) context.fireChannelRead(packet);
+        } finally { raw.release(); }
+    }
+    private void recover(int x, int z) {
+        long pos = ((long) z << 32) | (x & 0xffffffffL);
+        Reference reference = references.remove(pos);
+        if (reference == null) {
+            networkLog("cache_miss_ignored", false, out -> {
+                out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("reason", "not_offered_or_already_recovered");
+            });
+            return;
+        }
+        suppressed.add(reference.hash());
+        while (suppressed.size() > 4096) suppressed.remove(suppressed.iterator().next());
+        misses++;
+        networkLog("cache_recovery_scheduled", false, out -> {
+            out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(reference.hash(), 16));
+        });
+        listener.player.level().getServer().execute(() -> {
+            if (listener.player.level() != reference.world()) { recoveryResult(x, z, "skipped_world_changed"); return; }
+            if (!io.papermc.paper.FeatureHooks.isChunkSent(listener.player, pos)) { recoveryResult(x, z, "skipped_outside_sent_view"); return; }
+            var chunk = reference.world().getChunkIfLoaded(x, z);
+            if (chunk != null) {
+                listener.send(new ClientboundLevelChunkWithLightPacket(chunk, reference.world().getLightEngine(), null, null, true));
+                recoveryResult(x, z, "full_chunk_queued");
+            } else recoveryResult(x, z, "skipped_chunk_unloaded");
+        });
+    }
+    private void recoveryResult(int x, int z, String result) {
+        try {
+            context.executor().execute(() -> {
+                if (!closed) networkLog("cache_recovery_result", false, out -> {
+                    out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("result", result);
+                });
+            });
+        } catch (java.util.concurrent.RejectedExecutionException shuttingDown) {
+            // Optional logging must not interrupt a server task when Netty is shutting down.
+        }
+    }
+    private static void requireEnd(FriendlyByteBuf data) { if (data.isReadable()) throw new DecoderException("Trailing NEB bytes"); }
+    @FunctionalInterface private interface PayloadWriter { void write(FriendlyByteBuf out); }
+    private void sendPayload(String channel, PayloadWriter writer) {
+        FriendlyByteBuf buffer = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            writer.write(buffer); byte[] bytes = new byte[buffer.readableBytes()]; buffer.readBytes(bytes);
+            listener.connection.send(new ClientboundCustomPayloadPacket(new DiscardedPayload(Identifier.parse(channel), bytes)));
+        } finally { buffer.release(); }
+    }
+    private void writePayloadDirect(String channel, PayloadWriter writer, ChannelPromise promise, boolean alreadyCompressed) {
+        FriendlyByteBuf packet = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            int customId = outboundTypes.entrySet().stream().filter(entry -> entry.getValue().equals("minecraft:custom_payload")).findFirst().orElseThrow().getKey();
+            packet.writeVarInt(customId); packet.writeIdentifier(Identifier.parse(channel)); writer.write(packet);
+            ChannelHandlerContext compressor = context.pipeline().context("compress");
+            if (alreadyCompressed && compressor != null) {
+                // Zstd output is already compressed. Vanilla's zero prefix denotes an uncompressed outer frame.
+                FriendlyByteBuf outer = new FriendlyByteBuf(Unpooled.buffer(packet.readableBytes() + 1));
+                outer.writeVarInt(0); outer.writeBytes(packet); packet.release();
+                compressor.write(outer, promise);
+            } else context.write(packet, promise);
+        } catch (RuntimeException failure) { if (packet.refCnt() > 0) packet.release(); throw failure; }
+    }
+    private void sendStats(long now) {
+        double seconds = Math.max(.001, (now - lastStats) / 1_000_000_000.0);
+        long[] totals = {inboundBaked, inboundRaw, aggregateBytes, aggregateRaw + avoidedBytes};
+        double[] rates = new double[4];
+        for (int i = 0; i < rates.length; i++) { rates[i] = (totals[i] - statsSamples[i]) / seconds; statsSamples[i] = totals[i]; }
+        // These counters cover NEB-managed flow, not the NIC or vanilla bypass traffic.
+        sendPayload("neb:stat_resp", out -> {
+            out.writeVarLong(inboundBaked); out.writeVarLong(inboundRaw); out.writeVarLong(aggregateBytes); out.writeVarLong(aggregateRaw + avoidedBytes);
+            for (double rate : rates) out.writeDouble(rate);
+            for (int i = 0; i < 3; i++) out.writeVarInt(0);
+            out.writeVarLong(hits); out.writeVarLong(full); out.writeVarLong(avoidedBytes); out.writeVarLong(0); out.writeVarLong(0);
+        });
+    }
+    private void fail(Throwable failure) {
+        networkLog("neb_error", true, out -> {
+            out.addProperty("error", failure.getClass().getSimpleName());
+            String message = String.valueOf(failure.getMessage());
+            out.addProperty("reason", message.substring(0, Math.min(256, message.length())));
+        });
+        LOGGER.warn("[neb-paper] {} connection closed: {}", listener.player.getScoreboardName(), failure.toString());
+        context.close();
+    }
+    public void close() {
+        Channel channel = listener.connection.channel;
+        if (channel == null) return;
+        channel.eventLoop().execute(() -> {
+            if (context == null || context.pipeline().get(NAME) != this) return;
+            // A stateful client must reconnect when its negotiated server adapter goes away.
+            if (negotiated) context.close();
+            cleanup();
+            if (context.pipeline().get(NAME) == this) context.pipeline().remove(this);
+        });
+    }
+    private void cleanup() {
+        if (closed) return;
+        logSummary("neb_closed");
+        closed = true; enabled = false;
+        if (flushTask != null) flushTask.cancel(false);
+        if (logTask != null) logTask.cancel(false);
+        pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null;
+        if (compression != null) compression.close();
+        LOGGER.info("[neb-paper] {} closed: refs={} full={} misses={} batches={} aggregate-body={} -> {} bytes",
+            listener.player.getScoreboardName(), hits, full, misses, batches, aggregateRaw, aggregateBytes);
+    }
+    @Override public void channelInactive(ChannelHandlerContext ctx) throws Exception { cleanup(); super.channelInactive(ctx); }
+    @Override public void handlerRemoved(ChannelHandlerContext ctx) { cleanup(); }
+
+    private void logTick() {
+        if (closed || !options.diagnostics()) return;
+        long now = System.nanoTime();
+        if (!enabled && !waitingNotice && now - createdAt >= 10_000_000_000L) {
+            waitingNotice = true;
+            networkLog("neb_waiting_for_client", true, out -> out.addProperty("awaiting", negotiated ? "ack" : "compatible_handshake"));
+        }
+        if (enabled && now - lastNetworkSummary >= options.summarySeconds() * 1_000_000_000L)
+            logSummary("neb_summary");
+    }
+    private static String dimension(ServerLevel level) {
+        return level.dimension() == null ? "unknown" : level.dimension().identifier().toString();
+    }
+    private void networkLog(String action, boolean important, Consumer<JsonObject> details) {
+        if (!options.diagnostics()) return;
+        long now = System.nanoTime();
+        if (now - detailWindow >= 10_000_000_000L) { detailWindow = now; detailRecords = 0; }
+        if (!important && ++detailRecords > 20) { omittedDetails++; return; }
+        JsonObject out = new JsonObject();
+        out.addProperty("action", action);
+        out.addProperty("player", listener.player.getScoreboardName());
+        out.addProperty("uuid", listener.player.getUUID().toString());
+        out.addProperty("connection", Long.toUnsignedString(nonce, 16));
+        out.addProperty("channel_id", listener.connection.channel.id().asLongText());
+        out.addProperty("dimension", dimension(world)); out.addProperty("enabled", enabled);
+        if (omittedDetails > 0) out.addProperty("rate_limited_network_details", omittedDetails);
+        details.accept(out);
+        LOGGER.info("[player-network] {}", out);
+        omittedDetails = 0;
+    }
+    private void logSummary(String action) {
+        long now = System.nanoTime();
+        double seconds = Math.max(.001, (now - lastNetworkSummary) / 1_000_000_000.0);
+        long[] totals = {hits, full, misses, aggregateBytes, inboundBaked, avoidedBytes, announcedHashes};
+        long[] delta = new long[totals.length];
+        for (int i = 0; i < totals.length; i++) { delta[i] = totals[i] - summarySamples[i]; summarySamples[i] = totals[i]; }
+        lastNetworkSummary = now;
+        networkLog(action, true, out -> {
+            out.addProperty("session_seconds", Math.max(0, now - createdAt) / 1_000_000_000L);
+            out.addProperty("interval_seconds", seconds);
+            out.addProperty("refs", hits); out.addProperty("full", full); out.addProperty("misses", misses);
+            out.addProperty("interval_refs", delta[0]); out.addProperty("interval_full", delta[1]); out.addProperty("interval_misses", delta[2]);
+            out.addProperty("tx_aggregate_body_bytes", aggregateBytes); out.addProperty("rx_aggregate_body_bytes", inboundBaked);
+            out.addProperty("tx_aggregate_body_Bps", delta[3] / seconds); out.addProperty("rx_aggregate_body_Bps", delta[4] / seconds);
+            out.addProperty("avoided_chunk_body_bytes", avoidedBytes); out.addProperty("announced_new_hashes", announcedHashes);
+            out.addProperty("interval_avoided_chunk_body_bytes", delta[5]); out.addProperty("interval_announced_new_hashes", delta[6]);
+            out.addProperty("queued_packets", pending.size()); out.addProperty("pending_references", references.size());
+            out.addProperty("measurement", "NEB aggregate bodies; excludes ordinary packets and TCP/IP");
+        });
+    }
+}

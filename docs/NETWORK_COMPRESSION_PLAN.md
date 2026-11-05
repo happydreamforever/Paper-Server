@@ -2,6 +2,10 @@
 
 Date: 2026-11-05. Stage: research and planning; production transport has not been changed.
 
+Implementation update: the consolidated plugin/mod is now on this feature branch.
+Use [NETWORK_COMPRESSION_SETUP.md](NETWORK_COMPRESSION_SETUP.md) for current build
+and deployment instructions. The audit below describes the starting main branches.
+
 ## Branches and current source of truth
 
 Both new branches are named `feature/network-compression`, created from the latest fetched `main`:
