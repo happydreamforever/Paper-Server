@@ -16,7 +16,7 @@ git pull --ff-only
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Install `network-compression/build/libs/solecraft-network-compression-1.0.0.jar` in the actual server's `plugins` directory while the server is stopped, then restart your existing Paper 1.21.11 server. Follow the module README for version-specific build requirements. This plugin uses Minecraft internals and targets 1.21.11 specifically. Its build uses this checkout's mapped server classes, so regenerate the branch's applied sources first; patching and compilation are separate invocations. Only the plugin JAR needs installing on the running server.
+Install `network-compression/build/libs/solecraft-network-compression-1.0.1.jar` in the actual server's `plugins` directory while the server is stopped, then restart your existing Paper 1.21.11 server. Follow the module README for version-specific build requirements. This plugin uses Minecraft internals and targets 1.21.11 specifically. Its build uses this checkout's mapped server classes, so regenerate the branch's applied sources first; patching and compilation are separate invocations. Only the plugin JAR needs installing on the running server.
 
 Remove the separate `SolecraftNetworkLogging` JAR and ByteCounter from the test installation when using consolidated diagnostics; retain backup copies outside `plugins`. The combined plugin supplies its own traffic measurement. Do not install two versions of the combined plugin. Existing custom server builds that already own the `solecraft-neb` transport must not receive a second transport handler; check startup and connection logs for compatibility messages.
 

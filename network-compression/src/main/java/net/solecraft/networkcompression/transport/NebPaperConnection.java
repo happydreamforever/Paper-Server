@@ -34,7 +34,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String AGGREGATE = "neb:packet_aggregation_packet";
     public static final String HELLO = "neb:paper_handshake";
     public static final int MAX_C2S_RAW = 16 * 1024;
-    private static final Set<String> BARRIERS = Set.of("minecraft:login", "minecraft:respawn", "minecraft:disconnect",
+    private static final Set<String> BARRIERS = Set.of("minecraft:bundle", "minecraft:bundle_delimiter",
+        "minecraft:login", "minecraft:respawn", "minecraft:disconnect",
         "minecraft:start_configuration", "minecraft:transfer", "minecraft:keep_alive", "minecraft:chunk_batch_start",
         "minecraft:chunk_batch_finished", "minecraft:player_position", "minecraft:player_chat", "minecraft:system_chat");
     private record Outbound(String type, byte[] body, ChannelPromise promise) {}
@@ -56,7 +57,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private final String serverId;
     private final long nonce = java.util.concurrent.ThreadLocalRandom.current().nextLong();
     private volatile boolean enabled;
-    private boolean negotiated, reconfiguring, transitioning;
+    private boolean negotiated, reconfiguring, transitioning, passingBundle;
     private volatile boolean closed;
     private int pendingBytes;
     private ChannelHandlerContext context;
@@ -139,11 +140,23 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
 
     @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) throws Exception {
-        if (!(message instanceof ByteBuf source) || !enabled || reconfiguring) { ctx.write(message, promise); return; }
+        if (!(message instanceof ByteBuf source) || reconfiguring) { ctx.write(message, promise); return; }
         ByteBuf copy = source.duplicate();
         String type;
         try { type = outboundTypes.get(VarInt.read(copy)); }
         catch (RuntimeException invalid) { flushPending(); ctx.write(message, promise); return; }
+        if ("minecraft:bundle_delimiter".equals(type)) {
+            // Delimiters are pipeline structure, never gameplay packets. Keep the
+            // complete vanilla bundle unchanged: aggregating only its members
+            // would defer their replay until after the vanilla bundle is closed.
+            // Track opening delimiters before negotiation as well, so an ACK
+            // received between writes cannot enable aggregation halfway through.
+            flushPending();
+            passingBundle = !passingBundle;
+            ctx.write(message, promise);
+            return;
+        }
+        if (!enabled || passingBundle) { ctx.write(message, promise); return; }
         if (type == null || BARRIERS.contains(type)) {
             flushPending();
             if ("minecraft:respawn".equals(type)) {

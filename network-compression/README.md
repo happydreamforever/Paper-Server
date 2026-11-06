@@ -18,7 +18,7 @@ On Linux replace `.\gradlew.bat` with `bash gradlew`. Patching and compilation m
 be separate invocations. This module compiles against the checkout's mapped server
 classes, so its build also compiles Paper. It does not require the old NEB core patches.
 
-Install `build/libs/solecraft-network-compression-1.0.0.jar` from this module into
+Install `build/libs/solecraft-network-compression-1.0.1.jar` from this module into
 your stopped server's `plugins` folder, then restart. Paper resolves Zstd JNI 1.5.7-6
 through the plugin descriptor's library dependency on first start. No Paper/API classes
 are bundled in the plugin. Keep only one installed copy. The matching client mod,
@@ -58,6 +58,10 @@ Both record streams are in `logs/latest.log` and share `channel_id` for correlat
   custom wrappers and frame lengths after attachment. Counts attempted writes rather
   than acknowledgements. Excludes pre-join login/configuration, TCP/IP retransmissions
   and resource-pack HTTP traffic. `neb_handler_present` is not successful negotiation.
+- Version 1.0.1 starts the measurement clock when the handler attaches, reports
+  `attach_delay_ms`, `timer_lag_ms` and `plugin_version`, and uses fixed-delay summaries
+  rather than rapid catch-up records. Compare actual interval durations, not an
+  assumed ten-second window or a short interval presented as a one-second peak.
 - `[player-network]`: offer, handshake acceptance/rejection, activation, cache inventory,
   reference/full/miss counters, recovery outcomes, aggregate-body bytes, avoided raw
   chunk-body bytes, periodic summaries, errors and close. Aggregate-body and avoided-body
@@ -73,6 +77,9 @@ rendering/native/performance checks remain necessary after JVM tests.
 ## Protocol and limits
 
 Wire channels and protocol-1 handshake remain compatible with the existing client.
+Version 1.0.1 keeps vanilla bundle delimiters and every member of those bundles
+on the ordinary path. Updated clients expand aggregates before the vanilla bundle
+handler, including structural packets emitted by older servers.
 The updated client bounds C2S aggregate raw bytes to 16 KiB before Zstd so ordinary
 Paper custom-payload limits are respected. Oversized original packets use their normal
 path. Ordinary clients never activate NEB. Compression history is per connection and

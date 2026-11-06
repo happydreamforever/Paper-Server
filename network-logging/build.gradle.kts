@@ -1,4 +1,4 @@
-version = "1.0.0"
+version = "1.0.1"
 dependencies {
     compileOnly(project(":paper-api"))
     compileOnly("io.netty:netty-transport:4.1.118.Final")

@@ -9,6 +9,7 @@ import io.papermc.paper.configuration.NetworkCompressionTestConfiguration;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.RegistryAccess;
 import net.minecraft.network.*;
+import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
 import net.minecraft.network.protocol.common.*;
 import net.minecraft.network.protocol.common.custom.DiscardedPayload;
@@ -113,6 +114,58 @@ class NebPipelineTest {
         enable(); channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false)); assertNull(channel.readOutbound());
         channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
         assertEquals(NebPaperConnection.AGGREGATE, readOutbound().type());
+    }
+    @Test void vanillaBundleAndItsMembersRemainByteIdenticalBetweenAggregates() {
+        enable();
+        var protocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY));
+        channel.pipeline().addAfter("encoder", "unbundler", new PacketBundleUnpacker(protocol.bundlerInfo()));
+        var bundle = new ClientboundBundlePacket(List.of(new ClientboundSetTimePacket(30, 40, false),
+            new ClientboundKeepAlivePacket(123)));
+        EmbeddedChannel vanilla = new EmbeddedChannel(new PacketEncoder<>(protocol), new PacketBundleUnpacker(protocol.bundlerInfo()));
+        try {
+            channel.writeOutbound(new ClientboundSetTimePacket(10, 20, false));
+            assertNull(channel.readOutbound());
+            channel.writeOutbound(bundle);
+            assertEquals(NebPaperConnection.AGGREGATE, readOutbound().type());
+            vanilla.writeOutbound(bundle);
+            for (int i = 0; i < 4; i++) {
+                ByteBuf expected = vanilla.readOutbound();
+                ByteBuf actual = channel.readOutbound();
+                assertNotNull(expected); assertNotNull(actual);
+                try { assertArrayEquals(ByteBufUtil.getBytes(expected), ByteBufUtil.getBytes(actual)); }
+                finally { expected.release(); actual.release(); }
+            }
+            assertNull(channel.readOutbound());
+            channel.writeOutbound(new ClientboundSetTimePacket(50, 60, false));
+            assertNull(channel.readOutbound());
+            channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+            assertEquals(NebPaperConnection.AGGREGATE, readOutbound().type());
+        } finally { vanilla.finishAndReleaseAll(); }
+    }
+    @Test void cachedChunksInsideVanillaBundleAreNeverReplacedByDeferredReferences() {
+        enable();
+        var protocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY));
+        List<Packet<?>> delimiters = new ArrayList<>();
+        protocol.bundlerInfo().unbundlePacket(new ClientboundBundlePacket(List.of()), delimiters::add);
+        assertEquals(2, delimiters.size());
+        byte[] snapshot = {1, 2, 3};
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(NebPaperConnection.snapshotHash(snapshot)); });
+        int[] chunkId = new int[1];
+        GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
+            if (type.id().toString().equals("minecraft:level_chunk_with_light")) chunkId[0] = id;
+        });
+        channel.writeOutbound(delimiters.getFirst());
+        ByteBuf opening = channel.readOutbound(); assertNotNull(opening); opening.release();
+        var chunk = new FriendlyByteBuf(Unpooled.buffer());
+        chunk.writeVarInt(chunkId[0]); chunk.writeInt(2); chunk.writeInt(3); chunk.writeBytes(snapshot);
+        byte[] expected = ByteBufUtil.getBytes(chunk);
+        channel.writeOutbound(chunk);
+        ByteBuf actual = channel.readOutbound(); assertNotNull(actual);
+        try { assertArrayEquals(expected, ByteBufUtil.getBytes(actual)); }
+        finally { actual.release(); }
+        channel.writeOutbound(delimiters.getLast());
+        ByteBuf closing = channel.readOutbound(); assertNotNull(closing); closing.release();
+        assertNull(channel.readOutbound());
     }
     @Test void inboundAggregateRestoresVanillaTickPacket() {
         enable(); FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.buffer());

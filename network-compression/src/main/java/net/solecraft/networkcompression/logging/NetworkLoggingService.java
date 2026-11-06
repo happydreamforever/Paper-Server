@@ -94,8 +94,9 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         Session previous = sessions.put(session.playerId, session);
         if (previous != null) closeOnEventLoop(previous, "replaced_connection");
         channel.pipeline().addBefore("splitter", HANDLER_NAME, session.counter);
+        session.beginMeasurement(System.nanoTime());
         session.emit("session_start", "game_phase_only");
-        session.timer = channel.eventLoop().scheduleAtFixedRate(() -> session.emit("summary", "periodic"),
+        session.timer = channel.eventLoop().scheduleWithFixedDelay(session::emitPeriodicSummary,
                 summaryIntervalSeconds, summaryIntervalSeconds, TimeUnit.SECONDS);
         channel.closeFuture().addListener(ignored -> session.close("channel_closed"));
     }
@@ -132,11 +133,13 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         final String playerName;
         final Channel channel;
         final TrafficCounter counter = new TrafficCounter();
-        final long startNanos = System.nanoTime();
-        long previousNanos = startNanos;
+        final long attachRequestedNanos = System.nanoTime();
+        long measurementStartNanos;
+        long previousNanos;
         long previousTxBytes;
         long previousRxBytes;
         ScheduledFuture<?> timer;
+        boolean measurementStarted;
         boolean closed;
 
         Session(UUID playerId, String playerName, Channel channel) {
@@ -145,10 +148,26 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
             this.channel = channel;
         }
 
+        void beginMeasurement(long attachedNanos) {
+            measurementStartNanos = attachedNanos;
+            previousNanos = attachedNanos;
+            measurementStarted = true;
+        }
+
         void emit(String action, String reason) {
+            emit(action, reason, 0L);
+        }
+
+        void emitPeriodicSummary() {
+            emit("summary", "periodic", TimeUnit.SECONDS.toNanos(summaryIntervalSeconds));
+        }
+
+        void emit(String action, String reason, long expectedIntervalNanos) {
             long now = System.nanoTime();
-            NetworkLogInterval interval = NetworkLogInterval.between(startNanos, previousNanos, now,
-                    previousTxBytes, previousRxBytes, counter.txBytes(), counter.rxBytes());
+            if (!measurementStarted) beginMeasurement(now);
+            NetworkLogInterval interval = NetworkLogInterval.between(attachRequestedNanos, measurementStartNanos,
+                    previousNanos, now, expectedIntervalNanos, previousTxBytes, previousRxBytes,
+                    counter.txBytes(), counter.rxBytes());
             JsonObject output = new JsonObject();
             output.addProperty("schema", 1);
             output.addProperty("time_utc", Instant.now().toString());
@@ -160,8 +179,11 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
             output.addProperty("player", playerName);
             output.addProperty("measurement", "framed_game_bytes_after_join");
             output.addProperty("server_version", serverVersion);
+            output.addProperty("plugin_version", plugin.getPluginMeta().getVersion());
             output.addProperty("session_seconds", interval.sessionSeconds());
             output.addProperty("interval_seconds", interval.intervalSeconds());
+            output.addProperty("attach_delay_ms", interval.attachDelayMillis());
+            output.addProperty("timer_lag_ms", interval.timerLagMillis());
             output.addProperty("tx_bytes", interval.txBytes());
             output.addProperty("rx_bytes", interval.rxBytes());
             output.addProperty("interval_tx_bytes", interval.intervalTxBytes());

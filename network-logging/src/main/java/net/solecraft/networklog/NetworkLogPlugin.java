@@ -19,6 +19,7 @@ import org.bukkit.plugin.java.JavaPlugin;
 /** Version-scoped reflective access avoids compiling a modified server to measure ordinary traffic. */
 public final class NetworkLogPlugin extends JavaPlugin implements Listener {
     private static final String HANDLER = "solecraft-network-log";
+    private static final long SUMMARY_INTERVAL_SECONDS = 10L;
     private final Map<UUID, Session> sessions = new ConcurrentHashMap<>();
 
     @Override public void onEnable() {
@@ -51,8 +52,10 @@ public final class NetworkLogPlugin extends JavaPlugin implements Listener {
                 Session old = sessions.put(player.getUniqueId(), session);
                 if (old != null) old.channel.eventLoop().execute(() -> old.close("replaced_connection"));
                 channel.pipeline().addBefore("splitter", HANDLER, session.counter);
+                session.beginMeasurement(System.nanoTime());
                 session.emit("session_start", "game_phase_only");
-                session.timer = channel.eventLoop().scheduleAtFixedRate(() -> session.emit("summary", "periodic"), 10, 10, TimeUnit.SECONDS);
+                session.timer = channel.eventLoop().scheduleWithFixedDelay(session::emitPeriodicSummary,
+                        SUMMARY_INTERVAL_SECONDS, SUMMARY_INTERVAL_SECONDS, TimeUnit.SECONDS);
                 channel.closeFuture().addListener(future -> session.close("channel_closed"));
             });
         } catch (ReflectiveOperationException | RuntimeException failure) {
@@ -71,27 +74,45 @@ public final class NetworkLogPlugin extends JavaPlugin implements Listener {
         final String name;
         final Channel channel;
         final TrafficCounter counter = new TrafficCounter();
-        final long start = System.nanoTime();
-        long last = start, lastTx, lastRx;
+        final long attachRequestedNanos = System.nanoTime();
+        long measurementStartNanos, previousNanos, lastTx, lastRx;
         ScheduledFuture<?> timer;
+        boolean measurementStarted;
         boolean closed;
         Session(UUID player, String name, Channel channel) { this.player = player; this.name = name; this.channel = channel; }
+        void beginMeasurement(long attachedNanos) {
+            measurementStartNanos = attachedNanos;
+            previousNanos = attachedNanos;
+            measurementStarted = true;
+        }
         void emit(String action, String reason) {
-            long now = System.nanoTime(); double seconds = Math.max(0.000001, (now - last) / 1e9);
+            emit(action, reason, 0L);
+        }
+        void emitPeriodicSummary() {
+            emit("summary", "periodic", TimeUnit.SECONDS.toNanos(SUMMARY_INTERVAL_SECONDS));
+        }
+        void emit(String action, String reason, long expectedIntervalNanos) {
+            long now = System.nanoTime();
+            if (!measurementStarted) beginMeasurement(now);
+            NetworkLogInterval interval = NetworkLogInterval.between(attachRequestedNanos, measurementStartNanos,
+                    previousNanos, now, expectedIntervalNanos, lastTx, lastRx, counter.tx, counter.rx);
             JsonObject out = new JsonObject();
             out.addProperty("schema", 1); out.addProperty("time_utc", Instant.now().toString());
             out.addProperty("action", action); out.addProperty("reason", reason);
-            out.addProperty("session", id.toString()); out.addProperty("player_uuid", player.toString()); out.addProperty("player", name);
+            out.addProperty("session", id.toString()); out.addProperty("channel_id", channel.id().asLongText());
+            out.addProperty("player_uuid", player.toString()); out.addProperty("player", name);
             out.addProperty("measurement", "framed_game_bytes_after_join");
             out.addProperty("server_version", getServer().getVersion());
-            out.addProperty("session_seconds", (now-start)/1e9); out.addProperty("interval_seconds", seconds);
-            out.addProperty("tx_bytes", counter.tx); out.addProperty("rx_bytes", counter.rx);
-            out.addProperty("interval_tx_bytes", counter.tx-lastTx); out.addProperty("interval_rx_bytes", counter.rx-lastRx);
-            out.addProperty("tx_Bps", (counter.tx-lastTx)/seconds); out.addProperty("rx_Bps", (counter.rx-lastRx)/seconds);
-            out.addProperty("combined_Bps", ((counter.tx-lastTx)+(counter.rx-lastRx))/seconds);
+            out.addProperty("plugin_version", getPluginMeta().getVersion());
+            out.addProperty("session_seconds", interval.sessionSeconds()); out.addProperty("interval_seconds", interval.intervalSeconds());
+            out.addProperty("attach_delay_ms", interval.attachDelayMillis()); out.addProperty("timer_lag_ms", interval.timerLagMillis());
+            out.addProperty("tx_bytes", interval.txBytes()); out.addProperty("rx_bytes", interval.rxBytes());
+            out.addProperty("interval_tx_bytes", interval.intervalTxBytes()); out.addProperty("interval_rx_bytes", interval.intervalRxBytes());
+            out.addProperty("tx_Bps", interval.txBytesPerSecond()); out.addProperty("rx_Bps", interval.rxBytesPerSecond());
+            out.addProperty("combined_Bps", interval.combinedBytesPerSecond());
             out.addProperty("neb_handler_present", channel.pipeline().context("solecraft-neb") != null);
             getLogger().info("[network-log] " + out);
-            last=now; lastTx=counter.tx; lastRx=counter.rx;
+            previousNanos=now; lastTx=interval.txBytes(); lastRx=interval.rxBytes();
         }
         void close(String reason) {
             if (closed) return;
