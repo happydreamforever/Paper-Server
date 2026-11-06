@@ -72,7 +72,10 @@ class NebPipelineTest {
         } finally { bytes.release(); }
     }
     private void enable() {
-        Payload hello = readOutbound(); assertEquals(NebPaperConnection.HELLO, hello.type());
+        enable(readOutbound());
+    }
+    private void enable(Payload hello) {
+        assertEquals(NebPaperConnection.HELLO, hello.type());
         FriendlyByteBuf bytes = new FriendlyByteBuf(Unpooled.wrappedBuffer(hello.data()));
         long nonce;
         try { assertEquals(1, bytes.readVarInt()); nonce = bytes.readLong(); assertFalse(bytes.readBoolean()); }
@@ -148,7 +151,7 @@ class NebPipelineTest {
         List<Packet<?>> delimiters = new ArrayList<>();
         protocol.bundlerInfo().unbundlePacket(new ClientboundBundlePacket(List.of()), delimiters::add);
         assertEquals(2, delimiters.size());
-        byte[] snapshot = {1, 2, 3};
+        byte[] snapshot = {0, 1, 2, 3}; // Empty heightmap map followed by an opaque snapshot tail.
         receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(NebPaperConnection.snapshotHash(snapshot)); });
         int[] chunkId = new int[1];
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
@@ -200,7 +203,7 @@ class NebPipelineTest {
         } finally { bytes.release(); }
     }
     @Test void incrementalSavedHashCanReplaceFullChunkWithReference() {
-        enable(); byte[] snapshot = {4,5,6,7,8}; long hash = NebPaperConnection.snapshotHash(snapshot);
+        enable(); byte[] snapshot = {0,4,5,6,7,8}; long hash = NebPaperConnection.snapshotHash(snapshot);
         receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(hash); });
         var chunk = new FriendlyByteBuf(Unpooled.buffer());
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> { if (type.id().toString().equals("minecraft:level_chunk_with_light")) chunk.writeVarInt(id); });
@@ -255,7 +258,7 @@ class NebPipelineTest {
         } finally { raw.release(); output.release(); }
     }
     @Test void cacheMissIsRecoveredOnlyOnceAndCannotReferenceLoop() {
-        enable(); byte[] snapshot = {1,2,3,4,5}; long hash = NebPaperConnection.snapshotHash(snapshot);
+        enable(); byte[] snapshot = {0,1,2,3,4,5}; long hash = NebPaperConnection.snapshotHash(snapshot);
         receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(hash); });
         int[] chunkId = new int[1];
         GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type,id) -> { if (type.id().toString().equals("minecraft:level_chunk_with_light")) chunkId[0] = id; });
@@ -269,7 +272,7 @@ class NebPipelineTest {
         assertEquals(NebPaperConnection.AGGREGATE, readOutbound().type());
     }
     @Test void unloadingOldViewsKeepsReferencesWorkingAcrossLongSessions() {
-        enable(); byte[] snapshot = {3,2,1}; long hash = NebPaperConnection.snapshotHash(snapshot);
+        enable(); byte[] snapshot = {0,3,2,1}; long hash = NebPaperConnection.snapshotHash(snapshot);
         receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(hash); });
         int[] chunkId = new int[1]; GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type,id) -> {
             if (type.id().toString().equals("minecraft:level_chunk_with_light")) chunkId[0] = id;
@@ -288,6 +291,142 @@ class NebPipelineTest {
     @Test void malformedAggregateClosesConnectionWithoutSilentPacketLoss() {
         enable(); receive(NebPaperConnection.AGGREGATE, out -> { out.writeBoolean(true); out.writeVarInt(Integer.MAX_VALUE); out.writeByte(1); });
         assertFalse(channel.isActive());
+    }
+    @Test void firstOrdinaryChunkIsCanonicalAndLaterMapOrderReusesItsSnapshot() throws Exception {
+        Payload hello = readOutbound();
+        FriendlyByteBuf cold = heightmapChunk(true, 3);
+        channel.writeOutbound(cold);
+        assertEquals(0, cold.refCnt());
+        ByteBuf canonical = channel.readOutbound();
+        assertNotNull(canonical);
+        long hash;
+        try {
+            assertEquals(0, canonical.readerIndex());
+            ByteBuf body = canonical.duplicate(); VarInt.read(body); body.skipBytes(8);
+            hash = NebPaperConnection.snapshotHash(ByteBufUtil.getBytes(body));
+            FriendlyByteBuf sorted = heightmapChunk(false, 0);
+            try { assertArrayEquals(ByteBufUtil.getBytes(sorted), ByteBufUtil.getBytes(canonical)); }
+            finally { sorted.release(); }
+        } finally { canonical.release(); }
+        assertEquals(1, handler.chunkDiagnostics().getAsJsonObject("chunk_full_reasons").get("pre_activation").getAsLong());
+        assertEquals(1, handler.chunkDiagnostics().get("total_normalized").getAsLong());
+        assertEquals(0, metric("full"));
+
+        enable(hello);
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(hash); });
+        channel.writeOutbound(heightmapChunk(false, 0));
+        Payload reference = readOutbound();
+        assertEquals("neb:chunk_hash", reference.type());
+        var data = new FriendlyByteBuf(Unpooled.wrappedBuffer(reference.data()));
+        try { assertEquals(12, data.readInt()); assertEquals(-9, data.readInt()); assertEquals(hash, data.readLong()); }
+        finally { data.release(); }
+        assertEquals(2, handler.chunkDiagnostics().get("chunk_packets_seen").getAsLong());
+        assertEquals(1, handler.chunkDiagnostics().get("chunk_full_total").getAsLong());
+        assertEquals(0, metric("full"));
+    }
+    @Test void bundledChunkIsCanonicalBeforeOrdinaryPassthrough() throws Exception {
+        enable();
+        List<Packet<?>> delimiters = bundleDelimiters();
+        channel.writeOutbound(delimiters.getFirst());
+        ByteBuf opening = channel.readOutbound(); opening.release();
+        FriendlyByteBuf original = heightmapChunk(true, 2);
+        channel.writeOutbound(original);
+        assertEquals(0, original.refCnt());
+        ByteBuf output = channel.readOutbound();
+        FriendlyByteBuf sorted = heightmapChunk(false, 0);
+        try { assertArrayEquals(ByteBufUtil.getBytes(sorted), ByteBufUtil.getBytes(output)); }
+        finally { output.release(); sorted.release(); }
+        channel.writeOutbound(delimiters.getLast());
+        ByteBuf closing = channel.readOutbound(); closing.release();
+        assertNull(channel.readOutbound());
+        var diagnostics = handler.chunkDiagnostics();
+        assertEquals(1, diagnostics.get("total_normalized").getAsLong());
+        assertEquals(1, diagnostics.getAsJsonObject("chunk_full_reasons").get("bundle_passthrough").getAsLong());
+        assertEquals(0, metric("full"));
+    }
+    @Test void allFullReasonsAreCountedWithoutChangingVanillaOrManagedFullSemantics() throws Exception {
+        byte[] first = {0, 1, 2, 3}, second = {0, 9, 8, 7};
+        Payload hello = readOutbound();
+        channel.writeOutbound(encodedChunk(1, 1, first));
+        drainOutbound();
+        enable(hello);
+        List<Packet<?>> delimiters = bundleDelimiters();
+        channel.writeOutbound(delimiters.getFirst());
+        channel.writeOutbound(encodedChunk(2, 2, first));
+        channel.writeOutbound(delimiters.getLast());
+        drainOutbound();
+        channel.writeOutbound(encodedChunk(3, 3, first)); // No manifest yet.
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(NebPaperConnection.snapshotHash(second)); });
+        channel.writeOutbound(encodedChunk(4, 4, first)); // This exact hash was not advertised.
+        handler.beginWorldChange(); channel.runPendingTasks();
+        channel.writeOutbound(encodedChunk(5, 5, first));
+        handler.changeWorld(world); channel.runPendingTasks();
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(NebPaperConnection.snapshotHash(first)); });
+        channel.writeOutbound(encodedChunk(7, 8, first));
+        receive("neb:chunk_request", out -> { out.writeInt(7); out.writeInt(8); });
+        channel.writeOutbound(encodedChunk(7, 8, first)); // Miss recovery suppresses the known hash.
+        for (int x = 0; x < 4096; x++) channel.writeOutbound(encodedChunk(x, 100, second));
+        channel.writeOutbound(encodedChunk(9000, 100, second));
+        channel.writeOutbound(new ClientboundKeepAlivePacket(1));
+        drainOutbound();
+        FriendlyByteBuf invalid = encodedChunk(10, 10, new byte[]{3}); // Truncated heightmap entries.
+        byte[] unchanged = ByteBufUtil.getBytes(invalid);
+        channel.writeOutbound(invalid);
+        ByteBuf output = channel.readOutbound();
+        assertNotNull(output);
+        try { assertArrayEquals(unchanged, ByteBufUtil.getBytes(output)); }
+        finally { output.release(); }
+        assertTrue(channel.isActive());
+        var diagnostics = handler.chunkDiagnostics();
+        var reasons = diagnostics.getAsJsonObject("chunk_full_reasons");
+        for (String reason : List.of("pre_activation", "bundle_passthrough", "world_transition", "no_manifest",
+            "hash_not_advertised", "hash_suppressed", "reference_limit", "invalid_snapshot")) {
+            assertEquals(1, reasons.get(reason).getAsLong(), reason);
+        }
+        assertEquals(4105, diagnostics.get("chunk_packets_seen").getAsLong());
+        assertEquals(8, diagnostics.get("chunk_full_total").getAsLong());
+        assertEquals(4096, diagnostics.get("offered_references").getAsLong());
+        assertEquals(diagnostics.get("pending_references"), diagnostics.get("offered_references"));
+        assertEquals(6, metric("full"));
+    }
+
+    private long metric(String name) throws ReflectiveOperationException {
+        Field field = NebPaperConnection.class.getDeclaredField(name); field.setAccessible(true);
+        return field.getLong(handler);
+    }
+    private void drainOutbound() {
+        ByteBuf output;
+        while ((output = channel.readOutbound()) != null) output.release();
+    }
+    private List<Packet<?>> bundleDelimiters() {
+        var protocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY));
+        List<Packet<?>> packets = new ArrayList<>();
+        protocol.bundlerInfo().unbundlePacket(new ClientboundBundlePacket(List.of()), packets::add);
+        return packets;
+    }
+    private FriendlyByteBuf encodedChunk(int x, int z, byte[] snapshot) {
+        var packet = new FriendlyByteBuf(Unpooled.buffer());
+        GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
+            if (type.id().toString().equals("minecraft:level_chunk_with_light")) packet.writeVarInt(id);
+        });
+        packet.writeInt(x); packet.writeInt(z); packet.writeBytes(snapshot);
+        return packet;
+    }
+    private FriendlyByteBuf heightmapChunk(boolean reversed, int prefixBytes) throws java.io.IOException {
+        byte[] fixture;
+        try (var input = getClass().getResourceAsStream("/neb-light-bearing-chunk.fixture")) { fixture = input.readAllBytes(); }
+        var packet = new FriendlyByteBuf(Unpooled.buffer());
+        packet.writeZero(prefixBytes); packet.readerIndex(prefixBytes);
+        GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
+            if (type.id().toString().equals("minecraft:level_chunk_with_light")) packet.writeVarInt(id);
+        });
+        packet.writeBytes(fixture, 0, 8);
+        packet.writeVarInt(2);
+        for (int type : reversed ? new int[]{4, 1} : new int[]{1, 4}) {
+            packet.writeVarInt(type); packet.writeVarInt(1); packet.writeLong(type * 111111L);
+        }
+        packet.writeBytes(fixture, 9, fixture.length - 9);
+        return packet;
     }
 }
 

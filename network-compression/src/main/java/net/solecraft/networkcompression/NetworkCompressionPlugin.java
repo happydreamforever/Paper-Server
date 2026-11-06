@@ -53,12 +53,11 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             }
         }
         if (getConfig().getBoolean("logging.enabled", true)) {
-            if (getServer().getPluginManager().isPluginEnabled("SolecraftNetworkLogging")) {
-                getLogger().warning("SolecraftNetworkLogging is already active; its wire logger is retained to avoid duplicate counters. Only this combined plugin is needed for new installations.");
-            } else {
-                logging = new NetworkLoggingService(this);
-                logging.start();
+            if (NetworkLoggingService.retireLegacyLogger(getServer().getPluginManager())) {
+                getLogger().warning("Disabled the superseded SolecraftNetworkLogging plugin; consolidated logging now owns traffic measurement. Remove its redundant JAR before the next restart.");
             }
+            logging = new NetworkLoggingService(this);
+            logging.start();
         }
         getServer().getPluginManager().registerEvents(this, this);
         if (getServer().getPluginManager().isPluginEnabled("ByteCounter")) {

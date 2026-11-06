@@ -18,7 +18,7 @@ On Linux replace `.\gradlew.bat` with `bash gradlew`. Patching and compilation m
 be separate invocations. This module compiles against the checkout's mapped server
 classes, so its build also compiles Paper. It does not require the old NEB core patches.
 
-Install `build/libs/solecraft-network-compression-1.0.1.jar` from this module into
+Install `build/libs/solecraft-network-compression-1.0.2.jar` from this module into
 your stopped server's `plugins` folder, then restart. Paper resolves Zstd JNI 1.5.7-6
 through the plugin descriptor's library dependency on first start. No Paper/API classes
 are bundled in the plugin. Keep only one installed copy. The matching client mod,
@@ -29,8 +29,11 @@ probe or incompatible Minecraft version disables custom transport and logs the r
 An already-installed core `solecraft-neb` handler is left in control; a second handler
 is not installed. Adapter classes use the plugin's own package to avoid core class collisions.
 Remove the old standalone wire logger and ByteCounter for a single diagnostic owner.
-If SolecraftNetworkLogging is still active, the plugin retains that existing wire logger
-and logs this decision. Head icons and unrelated gameplay plugins remain separate.
+With consolidated logging enabled, version 1.0.2 disables a still-active standalone
+SolecraftNetworkLogging plugin and starts its own counter. It logs that handover;
+remove the redundant standalone JAR before your next restart. With consolidated
+logging disabled, the standalone logger is left alone. Head icons and unrelated
+gameplay plugins remain separate.
 
 ## Options and command
 
@@ -67,6 +70,15 @@ Both record streams are in `logs/latest.log` and share `channel_id` for correlat
   chunk-body bytes, periodic summaries, errors and close. Aggregate-body and avoided-body
   values must not be presented as total wire bandwidth.
 
+Version 1.0.2 adds `chunk_packets_seen`, `chunk_full_total`, `chunk_full_reasons` and
+their interval counterparts, plus `total_normalized`. These cover all chunk decisions,
+including ordinary pre-activation/bundled sends; the legacy `full` counter keeps its
+previous narrower scope. `offered_references` clarifies recovery bookkeeping, not
+success acknowledgements. At activation, `wire_checkpoint_available` indicates whether
+`framed_game_tx_bytes_at_activation`/`framed_game_rx_bytes_at_activation` are present.
+See [the warm-cache investigation](../docs/NETWORK_COMPRESSION_11_5_02.md) for definitions
+and the controlled rejoin test.
+
 Keep complete startup and session logs. On the client, `[neb-client]` records in
 `latestlog.txt` report negotiation, aggregate-body and cache outcomes with their scope.
 Start with one cold join, an app relaunch/warm rejoin, then 60 seconds standing still
@@ -90,8 +102,10 @@ server heightmap-map serialization order. Cache identity/digests and bounded rec
 remain compatible with existing NEB caches. Legacy standalone cache files are retained
 for rollback, not imported or run simultaneously.
 
-Vanilla heightmap map ordering may change across server JVM restarts. This can cause
-safe full refreshes even when terrain is unchanged; persisted files do not guarantee
-cross-restart hits. Compare warm rejoins against the same running server first.
+Version 1.0.2 sorts outgoing heightmap entries by their protocol type ID before hashing
+and sending, preserving all coordinates, long arrays and trailing packet bytes. This
+removes one avoidable cross-JVM hash variation without changing the digest or cache
+format. Old noncanonical snapshots remain on disk but may need one refresh. Changes
+to terrain, lighting or other snapshot contents still produce valid cache misses.
 
 GPL-3.0 NEB provenance/license are included under `src/main/resources/META-INF`.

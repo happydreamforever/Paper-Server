@@ -21,6 +21,7 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.Plugin;
+import org.bukkit.plugin.PluginManager;
 
 /** Embeddable post-framing game traffic logger owned by the consolidated plugin. */
 public final class NetworkLoggingService implements Listener, AutoCloseable {
@@ -33,6 +34,23 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
 
     public NetworkLoggingService(Plugin plugin) {
         this.plugin = Objects.requireNonNull(plugin, "plugin");
+    }
+
+    /** Retire the superseded logger only when consolidated logging was requested. */
+    public static boolean retireLegacyLogger(PluginManager manager) {
+        Plugin legacy = manager.getPlugin("SolecraftNetworkLogging");
+        if (legacy == null || !legacy.isEnabled()) return false;
+        manager.disablePlugin(legacy);
+        return true;
+    }
+
+    public record WireSnapshot(long txBytes, long rxBytes) {}
+
+    /** Same measurement boundary as the periodic wire records; caller must own the event loop. */
+    public static WireSnapshot wireSnapshot(Channel channel) {
+        if (!channel.eventLoop().inEventLoop()) throw new IllegalStateException("Wire snapshot requires the event loop");
+        TrafficCounter counter = channel.pipeline().get(TrafficCounter.class);
+        return counter == null ? null : new WireSnapshot(counter.txBytes(), counter.rxBytes());
     }
 
     /** Registers listeners and attaches to players already online. Safe to call more than once. */

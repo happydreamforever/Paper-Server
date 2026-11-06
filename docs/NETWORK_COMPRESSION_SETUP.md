@@ -16,7 +16,7 @@ git pull --ff-only
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Install `network-compression/build/libs/solecraft-network-compression-1.0.1.jar` in the actual server's `plugins` directory while the server is stopped, then restart your existing Paper 1.21.11 server. Follow the module README for version-specific build requirements. This plugin uses Minecraft internals and targets 1.21.11 specifically. Its build uses this checkout's mapped server classes, so regenerate the branch's applied sources first; patching and compilation are separate invocations. Only the plugin JAR needs installing on the running server.
+Install `network-compression/build/libs/solecraft-network-compression-1.0.2.jar` in the actual server's `plugins` directory while the server is stopped, then restart your existing Paper 1.21.11 server. Follow the module README for version-specific build requirements. This plugin uses Minecraft internals and targets 1.21.11 specifically. Its build uses this checkout's mapped server classes, so regenerate the branch's applied sources first; patching and compilation are separate invocations. Only the plugin JAR needs installing on the running server.
 
 Remove the separate `SolecraftNetworkLogging` JAR and ByteCounter from the test installation when using consolidated diagnostics; retain backup copies outside `plugins`. The combined plugin supplies its own traffic measurement. Do not install two versions of the combined plugin. Existing custom server builds that already own the `solecraft-neb` transport must not receive a second transport handler; check startup and connection logs for compatibility messages.
 
@@ -60,10 +60,12 @@ off for ordinary tests; enabling it adds rate-limited reference/full-chunk recor
 
 Client network settings: `<gameDir>/config/NotEnoughBandwidthConfig.json`. Persistent snapshots: `<gameDir>/neb_cache/<server-hash>/`. Retain these files across relaunches. The older standalone cache format is not imported automatically. Client Zstd native libraries are supplied by the APK; copying only the mod into an old APK is insufficient.
 
-Cache files persist across server restarts, but byte-order changes in vanilla heightmap
-serialization can invalidate hashes even for unchanged terrain. Such chunks safely
-download again. Do not assume a 100% hit rate after a server restart; first compare
-rejoins against the same running server.
+Server plugin 1.0.2 stabilizes outgoing heightmap ordering, allowing unchanged snapshots
+to retain the same hash when that ordering previously changed across server restarts.
+Files and digest formats are unchanged. Existing noncanonical entries stay on disk but
+may require one full refresh after upgrading. Actual terrain, lighting or other packet
+content changes still legitimately require refreshes. Client solecraft.4 also avoids
+sampling/training dictionaries on the physical client; it still accepts server dictionaries.
 
 Server diagnostics are written to `logs/latest.log`; client JVM diagnostics appear in the launcher's `latestlog.txt`. Keep complete log files, including startup and disconnect records. Match player identity, connection identifiers and timestamps when comparing summaries. Framed TX/RX totals and NEB compression/cache statistics have different scopes: aggregate-only bytes are not the whole connection, and a present handler is not proof of successful negotiation. The server module README describes the record schema and settings.
 

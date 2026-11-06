@@ -24,6 +24,7 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.solecraft.networkcompression.transport.wire.*;
+import net.solecraft.networkcompression.logging.NetworkLoggingService;
 
 import org.slf4j.Logger;
 
@@ -40,6 +41,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         "minecraft:chunk_batch_finished", "minecraft:player_position", "minecraft:player_chat", "minecraft:system_chat");
     private record Outbound(String type, byte[] body, ChannelPromise promise) {}
     private record Reference(ServerLevel world, long hash) {}
+    private enum FullChunkReason {
+        PRE_ACTIVATION, BUNDLE_PASSTHROUGH, WORLD_TRANSITION, NO_MANIFEST,
+        HASH_NOT_ADVERTISED, HASH_SUPPRESSED, REFERENCE_LIMIT, INVALID_SNAPSHOT;
+
+        String key() { return name().toLowerCase(Locale.ROOT); }
+    }
     public record Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis) {
         public Options {
             summarySeconds = Math.max(1, Math.min(60, summarySeconds));
@@ -69,13 +76,16 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private long window = System.nanoTime(), receivedBytes;
     private int requests, controls;
     private long hits, full, misses, avoidedBytes, batches, aggregateRaw, aggregateBytes, inboundRaw, inboundBaked;
+    private long chunkPacketsSeen, fullChunkPackets, totalNormalized;
+    private final EnumMap<FullChunkReason, Long> fullChunkReasons = new EnumMap<>(FullChunkReason.class);
+    private final long[] reasonSamples = new long[FullChunkReason.values().length];
     private long lastStats = System.nanoTime();
     private final long[] statsSamples = new long[4];
     private final long createdAt = System.nanoTime();
     private long lastNetworkSummary = createdAt, detailWindow = createdAt, announcedHashes, omittedDetails;
     private int detailRecords;
     private boolean waitingNotice;
-    private final long[] summarySamples = new long[7];
+    private final long[] summarySamples = new long[10];
 
     private NebPaperConnection(ServerGamePacketListenerImpl listener, ServerLevel world, Options options) {
         this.listener = listener; this.world = world; this.options = options;
@@ -145,6 +155,37 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         String type;
         try { type = outboundTypes.get(VarInt.read(copy)); }
         catch (RuntimeException invalid) { flushPending(); ctx.write(message, promise); return; }
+        boolean chunkPacket = "minecraft:level_chunk_with_light".equals(type);
+        if (chunkPacket) {
+            chunkPacketsSeen++;
+            ByteBuf normalized = null;
+            try {
+                normalized = CanonicalChunkPacket.normalize(source, copy.readerIndex());
+                if (normalized != source) {
+                    ByteBuf canonicalBody = normalized.duplicate();
+                    VarInt.read(canonicalBody);
+                    source.release();
+                    source = normalized;
+                    message = normalized;
+                    copy = canonicalBody;
+                    totalNormalized++;
+                }
+            } catch (RuntimeException invalid) {
+                if (normalized != null && normalized != source && normalized.refCnt() > 0) normalized.release();
+                if (enabled && !passingBundle) full++;
+                recordFullChunk(FullChunkReason.INVALID_SNAPSHOT, copy);
+                int packetBytes = source.readableBytes();
+                networkLog("chunk_normalization_failed", false, out -> {
+                    out.addProperty("reason", "invalid_snapshot");
+                    out.addProperty("error", invalid.getClass().getSimpleName());
+                    out.addProperty("encoded_packet_bytes", packetBytes);
+                    out.addProperty("action_taken", "original_packet_sent_without_cache_reference");
+                });
+                flushPending();
+                ctx.write(message, promise);
+                return;
+            }
+        }
         if ("minecraft:bundle_delimiter".equals(type)) {
             // Delimiters are pipeline structure, never gameplay packets. Keep the
             // complete vanilla bundle unchanged: aggregating only its members
@@ -156,7 +197,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             ctx.write(message, promise);
             return;
         }
-        if (!enabled || passingBundle) { ctx.write(message, promise); return; }
+        if (!enabled || passingBundle) {
+            if (chunkPacket) recordFullChunk(!enabled ? FullChunkReason.PRE_ACTIVATION : FullChunkReason.BUNDLE_PASSTHROUGH, copy);
+            ctx.write(message, promise); return;
+        }
         if (type == null || BARRIERS.contains(type)) {
             flushPending();
             if ("minecraft:respawn".equals(type)) {
@@ -172,16 +216,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             // Unknown plugin payload codecs belong to their plugins, so preserve their normal wrapper.
             flushPending(); ctx.write(message, promise); return;
         }
-        if (type.equals("minecraft:level_chunk_with_light")) {
-            if (tryReference(copy, promise)) { source.release(); return; }
+        if (chunkPacket) {
+            FullChunkReason reason = tryReference(copy, promise);
+            if (reason == null) { source.release(); return; }
             full++;
-            if (options.chunkDetails() && copy.readableBytes() >= 8) {
-                int x = copy.getInt(copy.readerIndex()), z = copy.getInt(copy.readerIndex() + 4), bytes = copy.readableBytes();
-                networkLog("chunk_full", false, out -> {
-                    out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("body_bytes", bytes);
-                    out.addProperty("cache_filter_present", bloom != null);
-                });
-            }
+            recordFullChunk(reason, copy);
         }
         int length = copy.readableBytes();
         if (length > 256 * 1024) { flushPending(); ctx.write(message, promise); return; }
@@ -193,14 +232,34 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             try { flushPending(); ctx.flush(); } catch (RuntimeException failure) { fail(failure); }
         }, options.batchWaitMillis(), TimeUnit.MILLISECONDS);
     }
-    private boolean tryReference(ByteBuf packetBody, ChannelPromise promise) {
-        if (transitioning || bloom == null || packetBody.readableBytes() <= 8) return false;
+    private void recordFullChunk(FullChunkReason reason, ByteBuf body) {
+        fullChunkPackets++;
+        fullChunkReasons.merge(reason, 1L, Long::sum);
+        if (options.chunkDetails() && body.readableBytes() >= 8) {
+            int x = body.getInt(body.readerIndex()), z = body.getInt(body.readerIndex() + 4), bytes = body.readableBytes();
+            networkLog("chunk_full", false, out -> {
+                out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("body_bytes", bytes);
+                out.addProperty("cache_filter_present", bloom != null); out.addProperty("reason", reason.key());
+                if (reason != FullChunkReason.INVALID_SNAPSHOT && bytes > 8 && bytes <= 256 * 1024) {
+                    byte[] snapshot = new byte[bytes - 8];
+                    body.getBytes(body.readerIndex() + 8, snapshot);
+                    out.addProperty("hash", Long.toUnsignedString(snapshotHash(snapshot), 16));
+                }
+            });
+        }
+    }
+    /** A null result means a reference was written; otherwise explains the full snapshot. */
+    private FullChunkReason tryReference(ByteBuf packetBody, ChannelPromise promise) {
+        if (transitioning) return FullChunkReason.WORLD_TRANSITION;
+        if (bloom == null) return FullChunkReason.NO_MANIFEST;
+        if (packetBody.readableBytes() <= 8) return FullChunkReason.INVALID_SNAPSHOT;
         int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
         byte[] snapshot = new byte[packetBody.readableBytes() - 8]; packetBody.getBytes(start + 8, snapshot);
         long hash = snapshotHash(snapshot);
-        if (suppressed.contains(hash) || !bloom.mightContain(hash)) return false;
+        if (suppressed.contains(hash)) return FullChunkReason.HASH_SUPPRESSED;
+        if (!bloom.mightContain(hash)) return FullChunkReason.HASH_NOT_ADVERTISED;
         long position = ((long) z << 32) | (x & 0xffffffffL);
-        if (references.size() >= 4096 && !references.containsKey(position)) return false;
+        if (references.size() >= 4096 && !references.containsKey(position)) return FullChunkReason.REFERENCE_LIMIT;
         references.put(position, new Reference(world, hash));
         flushPending();
         writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
@@ -211,7 +270,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         });
         if (hits == 1 || hits % 100 == 0) LOGGER.info("[neb-paper] {} refs={} full={} misses={} avoided-body-bytes={}",
             listener.player.getScoreboardName(), hits, full, misses, avoidedBytes);
-        return true;
+        return null;
     }
     public static long snapshotHash(byte[] bytes) {
         try { return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes)).getLong(); }
@@ -285,6 +344,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     LOGGER.info("[neb-paper] {} enabled NEB 1.21.11 batching, Zstd and persistent chunk cache", listener.player.getScoreboardName());
                     networkLog("neb_enabled", true, out -> {
                         out.addProperty("cache_filter_present", bloom != null); out.addProperty("compression", "zstd"); out.addProperty("batch_wait_ms", options.batchWaitMillis());
+                        var checkpoint = NetworkLoggingService.wireSnapshot(listener.connection.channel);
+                        out.addProperty("wire_checkpoint_available", checkpoint != null);
+                        if (checkpoint != null) {
+                            out.addProperty("framed_game_tx_bytes_at_activation", checkpoint.txBytes());
+                            out.addProperty("framed_game_rx_bytes_at_activation", checkpoint.rxBytes());
+                        }
                     });
                 }
             } else if (negotiated && type.equals("neb:chunk_cache_manifest")) {
@@ -488,12 +553,29 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         LOGGER.info("[player-network] {}", out);
         omittedDetails = 0;
     }
+    /** Fresh event-loop-owned snapshot; counts include ordinary and bundled chunk packets. */
+    JsonObject chunkDiagnostics() {
+        JsonObject out = new JsonObject(), reasons = new JsonObject();
+        for (FullChunkReason reason : FullChunkReason.values()) reasons.addProperty(reason.key(), fullChunkReasons.getOrDefault(reason, 0L));
+        out.addProperty("chunk_packets_seen", chunkPacketsSeen); out.addProperty("chunk_full_total", fullChunkPackets);
+        out.addProperty("total_normalized", totalNormalized); out.add("chunk_full_reasons", reasons);
+        out.addProperty("pending_references", references.size()); out.addProperty("offered_references", references.size());
+        out.addProperty("reference_tracking", "offered chunks retained for miss recovery; no success ACK expected");
+        return out;
+    }
     private void logSummary(String action) {
         long now = System.nanoTime();
         double seconds = Math.max(.001, (now - lastNetworkSummary) / 1_000_000_000.0);
-        long[] totals = {hits, full, misses, aggregateBytes, inboundBaked, avoidedBytes, announcedHashes};
+        long[] totals = {hits, full, misses, aggregateBytes, inboundBaked, avoidedBytes, announcedHashes,
+            chunkPacketsSeen, fullChunkPackets, totalNormalized};
         long[] delta = new long[totals.length];
         for (int i = 0; i < totals.length; i++) { delta[i] = totals[i] - summarySamples[i]; summarySamples[i] = totals[i]; }
+        JsonObject chunks = chunkDiagnostics(), intervalReasons = new JsonObject();
+        for (FullChunkReason reason : FullChunkReason.values()) {
+            long count = fullChunkReasons.getOrDefault(reason, 0L);
+            intervalReasons.addProperty(reason.key(), count - reasonSamples[reason.ordinal()]);
+            reasonSamples[reason.ordinal()] = count;
+        }
         lastNetworkSummary = now;
         networkLog(action, true, out -> {
             out.addProperty("session_seconds", Math.max(0, now - createdAt) / 1_000_000_000L);
@@ -504,7 +586,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             out.addProperty("tx_aggregate_body_Bps", delta[3] / seconds); out.addProperty("rx_aggregate_body_Bps", delta[4] / seconds);
             out.addProperty("avoided_chunk_body_bytes", avoidedBytes); out.addProperty("announced_new_hashes", announcedHashes);
             out.addProperty("interval_avoided_chunk_body_bytes", delta[5]); out.addProperty("interval_announced_new_hashes", delta[6]);
-            out.addProperty("queued_packets", pending.size()); out.addProperty("pending_references", references.size());
+            out.addProperty("queued_packets", pending.size());
+            chunks.entrySet().forEach(entry -> out.add(entry.getKey(), entry.getValue()));
+            out.addProperty("interval_chunk_packets_seen", delta[7]); out.addProperty("interval_chunk_full_total", delta[8]);
+            out.addProperty("interval_normalized", delta[9]);
+            out.add("interval_chunk_full_reasons", intervalReasons);
             out.addProperty("measurement", "NEB aggregate bodies; excludes ordinary packets and TCP/IP");
         });
     }
