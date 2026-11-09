@@ -155,6 +155,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         String type;
         try { type = outboundTypes.get(VarInt.read(copy)); }
         catch (RuntimeException invalid) { flushPending(); ctx.write(message, promise); return; }
+        recordPacket("original_packet_with_id", "s2c", type, source);
         boolean chunkPacket = "minecraft:level_chunk_with_light".equals(type);
         if (chunkPacket) {
             chunkPacketsSeen++;
@@ -284,6 +285,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         try {
             for (Outbound frame : batch) { index.write(raw, frame.type()); raw.writeVarInt(frame.body().length); raw.writeBytes(frame.body()); }
             byte[] bytes = new byte[raw.readableBytes()]; raw.readBytes(bytes);
+            recordPacket("aggregate_raw", "s2c", "neb:aggregate", Unpooled.wrappedBuffer(bytes));
             byte[] encoded = bytes.length >= 32 ? compression.compress(bytes) : bytes;
             ChannelPromise combined = context.newPromise();
             combined.addListener(result -> {
@@ -391,6 +393,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (length < 1 || length > MAX_C2S_RAW) throw new DecoderException("NEB C2S raw frame exceeds 16 KiB");
         byte[] bytes = new byte[data.readableBytes()]; data.readBytes(bytes);
         byte[] body = compressed ? compression.decompress(bytes, length) : bytes;
+        recordPacket("aggregate_raw", "c2s", "neb:aggregate", Unpooled.wrappedBuffer(body));
         inboundRaw += body.length; inboundBaked += baked;
         FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.wrappedBuffer(body));
         try {
@@ -508,6 +511,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             cleanup();
             if (context.pipeline().get(NAME) == this) context.pipeline().remove(this);
         });
+    }
+    private void recordPacket(String view, String direction, String type, ByteBuf bytes) {
+        try {
+            net.solecraft.networkcompression.recording.PacketRecording.capture(context.channel(),
+                Boolean.getBoolean("solecraft.recordPackets"), java.nio.file.Path.of("packet-recordings"),
+                view, direction, type, bytes);
+        } finally {
+            if (view.equals("aggregate_raw")) bytes.release();
+        }
     }
     private void cleanup() {
         if (closed) return;

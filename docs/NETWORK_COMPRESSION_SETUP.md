@@ -76,3 +76,7 @@ Server diagnostics are written to `logs/latest.log`; client JVM diagnostics appe
 3. Edit a block, rejoin and verify the change. Walk, change worlds and test ordinary unmodified clients. Check for timeouts, decode failures or stale terrain.
 
 Keep world, view distance, route and player count constant when comparing runs. This integration does not establish a universal bandwidth rate. Actual LDPlayer/native/runtime testing remains necessary even after automated tests pass.
+
+## Optional compression benchmark recording
+
+For the short Windows test that captures inputs for comparing new compression algorithms, see [PACKET_RECORDING.md](PACKET_RECORDING.md). Recording is disabled by default.
