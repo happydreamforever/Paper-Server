@@ -1,0 +1,849 @@
+{
+  "index_source_sha256": "e0cd8018efd72be511423ab90d98dfba38a9bfddf2d22d623c49e7ea97dfb39f",
+  "files": [
+    {
+      "file": "1794290601913-00db01fffe2b8470-000016d2-00000000-36f5e603825dcbf4-e34be660.scpr",
+      "dropped_records": 0,
+      "families": {
+        "aggregate_raw/c2s": [
+          {
+            "type": "minecraft:move_player_pos",
+            "bytes": 8961,
+            "packets": 309
+          },
+          {
+            "type": "minecraft:client_tick_end",
+            "bytes": 6124,
+            "packets": 1531
+          },
+          {
+            "type": "minecraft:move_player_pos_rot",
+            "bytes": 4773,
+            "packets": 129
+          },
+          {
+            "type": "minecraft:move_player_rot",
+            "bytes": 3484,
+            "packets": 268
+          },
+          {
+            "type": "minecraft:keep_alive",
+            "bytes": 2604,
+            "packets": 84
+          },
+          {
+            "type": "minecraft:use_item_on",
+            "bytes": 464,
+            "packets": 16
+          },
+          {
+            "type": "minecraft:player_input",
+            "bytes": 195,
+            "packets": 39
+          },
+          {
+            "type": "minecraft:move_player_status_only",
+            "bytes": 15,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:accept_teleportation",
+            "bytes": 4,
+            "packets": 1
+          }
+        ],
+        "aggregate_raw/s2c": [
+          {
+            "type": "minecraft:level_chunk_with_light",
+            "bytes": 267586,
+            "packets": 7
+          },
+          {
+            "type": "minecraft:light_update",
+            "bytes": 6222,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:set_entity_data",
+            "bytes": 4488,
+            "packets": 52
+          },
+          {
+            "type": "minecraft:move_entity_pos",
+            "bytes": 3729,
+            "packets": 339
+          },
+          {
+            "type": "minecraft:set_entity_motion",
+            "bytes": 2270,
+            "packets": 227
+          },
+          {
+            "type": "minecraft:entity_position_sync",
+            "bytes": 1952,
+            "packets": 32
+          },
+          {
+            "type": "minecraft:set_time",
+            "bytes": 1620,
+            "packets": 81
+          },
+          {
+            "type": "minecraft:sound",
+            "bytes": 1360,
+            "packets": 40
+          },
+          {
+            "type": "minecraft:move_entity_pos_rot",
+            "bytes": 1313,
+            "packets": 101
+          },
+          {
+            "type": "minecraft:rotate_head",
+            "bytes": 875,
+            "packets": 175
+          },
+          {
+            "type": "minecraft:block_update",
+            "bytes": 426,
+            "packets": 35
+          },
+          {
+            "type": "minecraft:forget_level_chunk",
+            "bytes": 363,
+            "packets": 33
+          },
+          {
+            "type": "minecraft:player_info_update",
+            "bytes": 67,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:block_changed_ack",
+            "bytes": 44,
+            "packets": 11
+          },
+          {
+            "type": "minecraft:set_chunk_cache_center",
+            "bytes": 39,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:move_entity_rot",
+            "bytes": 35,
+            "packets": 5
+          }
+        ]
+      }
+    },
+    {
+      "file": "1794290721646-00db01fffe2b8470-000016d2-00000001-175114dbba5fa356-5d7aeb51.scpr",
+      "dropped_records": 0,
+      "families": {
+        "aggregate_raw/c2s": [
+          {
+            "type": "minecraft:move_player_pos",
+            "bytes": 16269,
+            "packets": 561
+          },
+          {
+            "type": "minecraft:move_player_pos_rot",
+            "bytes": 10175,
+            "packets": 275
+          },
+          {
+            "type": "minecraft:client_tick_end",
+            "bytes": 4572,
+            "packets": 1143
+          },
+          {
+            "type": "minecraft:keep_alive",
+            "bytes": 1705,
+            "packets": 55
+          },
+          {
+            "type": "minecraft:move_player_rot",
+            "bytes": 455,
+            "packets": 35
+          },
+          {
+            "type": "minecraft:player_input",
+            "bytes": 335,
+            "packets": 67
+          },
+          {
+            "type": "minecraft:move_player_status_only",
+            "bytes": 5,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:player_loaded",
+            "bytes": 4,
+            "packets": 1
+          }
+        ],
+        "aggregate_raw/s2c": [
+          {
+            "type": "minecraft:level_chunk_with_light",
+            "bytes": 119972,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:set_entity_data",
+            "bytes": 6693,
+            "packets": 358
+          },
+          {
+            "type": "minecraft:light_update",
+            "bytes": 6234,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:move_entity_pos",
+            "bytes": 3160,
+            "packets": 272
+          },
+          {
+            "type": "minecraft:set_time",
+            "bytes": 1100,
+            "packets": 55
+          },
+          {
+            "type": "minecraft:forget_level_chunk",
+            "bytes": 1056,
+            "packets": 96
+          },
+          {
+            "type": "minecraft:set_entity_motion",
+            "bytes": 610,
+            "packets": 61
+          },
+          {
+            "type": "minecraft:sound",
+            "bytes": 374,
+            "packets": 11
+          },
+          {
+            "type": "minecraft:move_entity_pos_rot",
+            "bytes": 312,
+            "packets": 24
+          },
+          {
+            "type": "minecraft:entity_position_sync",
+            "bytes": 307,
+            "packets": 5
+          },
+          {
+            "type": "minecraft:rotate_head",
+            "bytes": 160,
+            "packets": 32
+          },
+          {
+            "type": "minecraft:set_chunk_cache_center",
+            "bytes": 117,
+            "packets": 9
+          },
+          {
+            "type": "minecraft:player_info_update",
+            "bytes": 44,
+            "packets": 2
+          },
+          {
+            "type": "minecraft:remove_entities",
+            "bytes": 15,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:block_update",
+            "bytes": 14,
+            "packets": 1
+          }
+        ]
+      }
+    },
+    {
+      "file": "1794290613877-98e7f4fffe5cca9f-00003540-00000001-08c7514c6d75ccb2-34112388.scpr",
+      "dropped_records": 36,
+      "families": {
+        "aggregate_raw/c2s": [
+          {
+            "type": "minecraft:move_player_pos",
+            "bytes": 8932,
+            "packets": 308
+          },
+          {
+            "type": "minecraft:client_tick_end",
+            "bytes": 6040,
+            "packets": 1510
+          },
+          {
+            "type": "minecraft:move_player_pos_rot",
+            "bytes": 4773,
+            "packets": 129
+          },
+          {
+            "type": "minecraft:move_player_rot",
+            "bytes": 3484,
+            "packets": 268
+          },
+          {
+            "type": "minecraft:keep_alive",
+            "bytes": 2573,
+            "packets": 83
+          },
+          {
+            "type": "minecraft:use_item_on",
+            "bytes": 464,
+            "packets": 16
+          },
+          {
+            "type": "minecraft:player_input",
+            "bytes": 195,
+            "packets": 39
+          },
+          {
+            "type": "minecraft:move_player_status_only",
+            "bytes": 15,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:accept_teleportation",
+            "bytes": 4,
+            "packets": 1
+          }
+        ],
+        "aggregate_raw/s2c": [
+          {
+            "type": "minecraft:level_chunk_with_light",
+            "bytes": 267586,
+            "packets": 7
+          },
+          {
+            "type": "minecraft:light_update",
+            "bytes": 6222,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:set_entity_data",
+            "bytes": 4488,
+            "packets": 52
+          },
+          {
+            "type": "minecraft:move_entity_pos",
+            "bytes": 3674,
+            "packets": 334
+          },
+          {
+            "type": "minecraft:set_entity_motion",
+            "bytes": 2240,
+            "packets": 224
+          },
+          {
+            "type": "minecraft:entity_position_sync",
+            "bytes": 1891,
+            "packets": 31
+          },
+          {
+            "type": "minecraft:set_time",
+            "bytes": 1600,
+            "packets": 80
+          },
+          {
+            "type": "minecraft:sound",
+            "bytes": 1326,
+            "packets": 39
+          },
+          {
+            "type": "minecraft:move_entity_pos_rot",
+            "bytes": 1313,
+            "packets": 101
+          },
+          {
+            "type": "minecraft:rotate_head",
+            "bytes": 865,
+            "packets": 173
+          },
+          {
+            "type": "minecraft:block_update",
+            "bytes": 426,
+            "packets": 35
+          },
+          {
+            "type": "minecraft:forget_level_chunk",
+            "bytes": 363,
+            "packets": 33
+          },
+          {
+            "type": "minecraft:player_info_update",
+            "bytes": 67,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:block_changed_ack",
+            "bytes": 44,
+            "packets": 11
+          },
+          {
+            "type": "minecraft:set_chunk_cache_center",
+            "bytes": 39,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:move_entity_rot",
+            "bytes": 35,
+            "packets": 5
+          }
+        ],
+        "original_packet_with_id/s2c": [
+          {
+            "type": "minecraft:level_chunk_with_light",
+            "bytes": 5596014,
+            "packets": 161
+          },
+          {
+            "type": "minecraft:set_entity_data",
+            "bytes": 7030,
+            "packets": 78
+          },
+          {
+            "type": "minecraft:light_update",
+            "bytes": 6213,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:move_entity_pos",
+            "bytes": 3114,
+            "packets": 346
+          },
+          {
+            "type": "minecraft:entity_position_sync",
+            "bytes": 2242,
+            "packets": 38
+          },
+          {
+            "type": "minecraft:set_entity_motion",
+            "bytes": 1856,
+            "packets": 232
+          },
+          {
+            "type": "minecraft:set_time",
+            "bytes": 1764,
+            "packets": 98
+          },
+          {
+            "type": "minecraft:commands",
+            "bytes": 1305,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:sound",
+            "bytes": 1248,
+            "packets": 39
+          },
+          {
+            "type": "minecraft:move_entity_pos_rot",
+            "bytes": 1133,
+            "packets": 103
+          },
+          {
+            "type": "minecraft:keep_alive",
+            "bytes": 864,
+            "packets": 96
+          },
+          {
+            "type": "minecraft:custom_payload",
+            "bytes": 617,
+            "packets": 4
+          },
+          {
+            "type": "minecraft:rotate_head",
+            "bytes": 540,
+            "packets": 180
+          },
+          {
+            "type": "minecraft:forget_level_chunk",
+            "bytes": 396,
+            "packets": 44
+          },
+          {
+            "type": "minecraft:block_update",
+            "bytes": 368,
+            "packets": 36
+          },
+          {
+            "type": "minecraft:system_chat",
+            "bytes": 287,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:add_entity",
+            "bytes": 208,
+            "packets": 4
+          },
+          {
+            "type": "minecraft:player_info_update",
+            "bytes": 98,
+            "packets": 4
+          },
+          {
+            "type": "minecraft:set_chunk_cache_center",
+            "bytes": 66,
+            "packets": 6
+          },
+          {
+            "type": "minecraft:container_set_content",
+            "bytes": 62,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:update_attributes",
+            "bytes": 62,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:player_position",
+            "bytes": 62,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:initialize_border",
+            "bytes": 41,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:set_default_spawn_position",
+            "bytes": 37,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:move_entity_rot",
+            "bytes": 25,
+            "packets": 5
+          },
+          {
+            "type": "minecraft:block_changed_ack",
+            "bytes": 22,
+            "packets": 11
+          },
+          {
+            "type": "minecraft:game_event",
+            "bytes": 18,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:set_health",
+            "bytes": 10,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:bundle_delimiter",
+            "bytes": 8,
+            "packets": 8
+          },
+          {
+            "type": "minecraft:set_experience",
+            "bytes": 7,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:ticking_state",
+            "bytes": 6,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:remove_entities",
+            "bytes": 3,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:set_chunk_cache_radius",
+            "bytes": 2,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:set_simulation_distance",
+            "bytes": 2,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:ticking_step",
+            "bytes": 2,
+            "packets": 1
+          }
+        ]
+      }
+    },
+    {
+      "file": "1794290722429-98e7f4fffe5cca9f-00003540-00000002-c2a3de7c4977a2c8-b8a3f5ac.scpr",
+      "dropped_records": 28,
+      "families": {
+        "aggregate_raw/c2s": [
+          {
+            "type": "minecraft:move_player_pos",
+            "bytes": 16269,
+            "packets": 561
+          },
+          {
+            "type": "minecraft:move_player_pos_rot",
+            "bytes": 10138,
+            "packets": 274
+          },
+          {
+            "type": "minecraft:client_tick_end",
+            "bytes": 4520,
+            "packets": 1130
+          },
+          {
+            "type": "minecraft:keep_alive",
+            "bytes": 1674,
+            "packets": 54
+          },
+          {
+            "type": "minecraft:move_player_rot",
+            "bytes": 416,
+            "packets": 32
+          },
+          {
+            "type": "minecraft:player_input",
+            "bytes": 335,
+            "packets": 67
+          },
+          {
+            "type": "minecraft:move_player_status_only",
+            "bytes": 5,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:player_loaded",
+            "bytes": 4,
+            "packets": 1
+          }
+        ],
+        "aggregate_raw/s2c": [
+          {
+            "type": "minecraft:level_chunk_with_light",
+            "bytes": 119972,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:set_entity_data",
+            "bytes": 6693,
+            "packets": 358
+          },
+          {
+            "type": "minecraft:light_update",
+            "bytes": 6234,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:move_entity_pos",
+            "bytes": 3137,
+            "packets": 270
+          },
+          {
+            "type": "minecraft:set_time",
+            "bytes": 1100,
+            "packets": 55
+          },
+          {
+            "type": "minecraft:forget_level_chunk",
+            "bytes": 1056,
+            "packets": 96
+          },
+          {
+            "type": "minecraft:set_entity_motion",
+            "bytes": 600,
+            "packets": 60
+          },
+          {
+            "type": "minecraft:sound",
+            "bytes": 374,
+            "packets": 11
+          },
+          {
+            "type": "minecraft:move_entity_pos_rot",
+            "bytes": 312,
+            "packets": 24
+          },
+          {
+            "type": "minecraft:entity_position_sync",
+            "bytes": 307,
+            "packets": 5
+          },
+          {
+            "type": "minecraft:rotate_head",
+            "bytes": 160,
+            "packets": 32
+          },
+          {
+            "type": "minecraft:set_chunk_cache_center",
+            "bytes": 117,
+            "packets": 9
+          },
+          {
+            "type": "minecraft:player_info_update",
+            "bytes": 44,
+            "packets": 2
+          },
+          {
+            "type": "minecraft:remove_entities",
+            "bytes": 15,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:block_update",
+            "bytes": 14,
+            "packets": 1
+          }
+        ],
+        "original_packet_with_id/s2c": [
+          {
+            "type": "minecraft:level_chunk_with_light",
+            "bytes": 7513054,
+            "packets": 213
+          },
+          {
+            "type": "minecraft:light_update",
+            "bytes": 6225,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:set_entity_data",
+            "bytes": 6080,
+            "packets": 362
+          },
+          {
+            "type": "minecraft:move_entity_pos",
+            "bytes": 2634,
+            "packets": 274
+          },
+          {
+            "type": "minecraft:set_time",
+            "bytes": 1044,
+            "packets": 58
+          },
+          {
+            "type": "minecraft:forget_level_chunk",
+            "bytes": 864,
+            "packets": 96
+          },
+          {
+            "type": "minecraft:custom_payload",
+            "bytes": 617,
+            "packets": 4
+          },
+          {
+            "type": "minecraft:keep_alive",
+            "bytes": 504,
+            "packets": 56
+          },
+          {
+            "type": "minecraft:set_entity_motion",
+            "bytes": 488,
+            "packets": 61
+          },
+          {
+            "type": "minecraft:entity_position_sync",
+            "bytes": 475,
+            "packets": 8
+          },
+          {
+            "type": "minecraft:sound",
+            "bytes": 352,
+            "packets": 11
+          },
+          {
+            "type": "minecraft:system_chat",
+            "bytes": 287,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:move_entity_pos_rot",
+            "bytes": 264,
+            "packets": 24
+          },
+          {
+            "type": "minecraft:add_entity",
+            "bytes": 209,
+            "packets": 4
+          },
+          {
+            "type": "minecraft:set_chunk_cache_center",
+            "bytes": 110,
+            "packets": 10
+          },
+          {
+            "type": "minecraft:rotate_head",
+            "bytes": 96,
+            "packets": 32
+          },
+          {
+            "type": "minecraft:container_set_content",
+            "bytes": 62,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:update_attributes",
+            "bytes": 62,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:player_info_update",
+            "bytes": 57,
+            "packets": 2
+          },
+          {
+            "type": "minecraft:initialize_border",
+            "bytes": 41,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:set_default_spawn_position",
+            "bytes": 37,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:game_event",
+            "bytes": 18,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:block_update",
+            "bytes": 12,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:remove_entities",
+            "bytes": 9,
+            "packets": 3
+          },
+          {
+            "type": "minecraft:bundle_delimiter",
+            "bytes": 8,
+            "packets": 8
+          },
+          {
+            "type": "minecraft:ticking_state",
+            "bytes": 6,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:set_chunk_cache_radius",
+            "bytes": 2,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:set_simulation_distance",
+            "bytes": 2,
+            "packets": 1
+          },
+          {
+            "type": "minecraft:ticking_step",
+            "bytes": 2,
+            "packets": 1
+          }
+        ]
+      }
+    }
+  ]
+}

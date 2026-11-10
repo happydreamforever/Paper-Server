@@ -1,0 +1,507 @@
+{
+  "schema": 1,
+  "view": "aggregate_raw",
+  "platform": "Linux-6.8.0-147-generic-x86_64-with-glibc2.39",
+  "python": "3.12.3 (main, Aug 31 2026, 10:18:26) [GCC 13.3.0]",
+  "repeats": 3,
+  "files": [
+    {
+      "file": "1794290601913-00db01fffe2b8470-000016d2-00000000-36f5e603825dcbf4-e34be660.scpr",
+      "sha256": "0fe3788f0152d4c48c963c9631cc142154b5e8d0da67495df8a910c49cc426a0",
+      "dropped_records": 0,
+      "inventory": {
+        "ordinary_frame_with_id/c2s": {
+          "records": 1869,
+          "raw_bytes": 79415
+        },
+        "ordinary_frame_with_id/s2c": {
+          "records": 923,
+          "raw_bytes": 4522139
+        },
+        "aggregate_raw/c2s": {
+          "records": 928,
+          "raw_bytes": 26624
+        },
+        "aggregate_raw/s2c": {
+          "records": 485,
+          "raw_bytes": 292389
+        }
+      }
+    },
+    {
+      "file": "1794290721646-00db01fffe2b8470-000016d2-00000001-175114dbba5fa356-5d7aeb51.scpr",
+      "sha256": "2f0c297edc4fc900c313faae0215d4f967ebd255dfe07588ad912b43cd8ebfdb",
+      "dropped_records": 0,
+      "inventory": {
+        "ordinary_frame_with_id/c2s": {
+          "records": 725,
+          "raw_bytes": 67702
+        },
+        "ordinary_frame_with_id/s2c": {
+          "records": 910,
+          "raw_bytes": 1448504
+        },
+        "aggregate_raw/c2s": {
+          "records": 703,
+          "raw_bytes": 33520
+        },
+        "aggregate_raw/s2c": {
+          "records": 532,
+          "raw_bytes": 140168
+        }
+      }
+    }
+  ],
+  "groups": [
+    {
+      "file": "1794290601913-00db01fffe2b8470-000016d2-00000000-36f5e603825dcbf4-e34be660.scpr",
+      "direction": "s2c",
+      "records": 485,
+      "first_ns": 41211791624,
+      "last_ns": 115937078696,
+      "raw_bytes": 292389,
+      "raw_sha256": "0f086578bc60a49b33ecaac7564079a5b69ab5fa80167b1f57b97812d0b7f931",
+      "type_bytes": {
+        "neb:aggregate": 292389
+      },
+      "results": [
+        {
+          "codec": "zstd-3",
+          "aggregate_payload_bytes": 58767,
+          "exact_roundtrip": true,
+          "compress_ms": 6.789577,
+          "decompress_ms": 0.831146,
+          "compress_batch_p95_ms": 0.131565,
+          "compress_batch_max_ms": 3.408655,
+          "decompress_batch_p95_ms": 0.019926,
+          "decompress_batch_max_ms": 0.141433,
+          "reduction_vs_zstd3_pct": 0.0
+        },
+        {
+          "codec": "zstd-6",
+          "aggregate_payload_bytes": 55309,
+          "exact_roundtrip": true,
+          "compress_ms": 12.977711,
+          "decompress_ms": 1.591993,
+          "compress_batch_p95_ms": 0.486394,
+          "compress_batch_max_ms": 5.047719,
+          "decompress_batch_p95_ms": 0.028172,
+          "decompress_batch_max_ms": 0.473299,
+          "reduction_vs_zstd3_pct": 5.884254768832848
+        },
+        {
+          "codec": "zstd-9",
+          "aggregate_payload_bytes": 54752,
+          "exact_roundtrip": true,
+          "compress_ms": 18.115812,
+          "decompress_ms": 1.084012,
+          "compress_batch_p95_ms": 0.723395,
+          "compress_batch_max_ms": 4.323163,
+          "decompress_batch_p95_ms": 0.04821,
+          "decompress_batch_max_ms": 0.163043,
+          "reduction_vs_zstd3_pct": 6.832065615056069
+        },
+        {
+          "codec": "brotli-4",
+          "aggregate_payload_bytes": 57776,
+          "exact_roundtrip": true,
+          "compress_ms": 29.550707,
+          "decompress_ms": 4.611944,
+          "compress_batch_p95_ms": 0.607879,
+          "compress_batch_max_ms": 8.130467,
+          "decompress_batch_p95_ms": 0.112609,
+          "decompress_batch_max_ms": 2.563163,
+          "reduction_vs_zstd3_pct": 1.6863205540524444
+        },
+        {
+          "codec": "brotli-6",
+          "aggregate_payload_bytes": 53350,
+          "exact_roundtrip": true,
+          "compress_ms": 30.946697,
+          "decompress_ms": 6.500887,
+          "compress_batch_p95_ms": 1.623716,
+          "compress_batch_max_ms": 8.550228,
+          "decompress_batch_p95_ms": 0.133267,
+          "decompress_batch_max_ms": 4.27888,
+          "reduction_vs_zstd3_pct": 9.217758265693332
+        },
+        {
+          "codec": "brotli-9",
+          "aggregate_payload_bytes": 53921,
+          "exact_roundtrip": true,
+          "compress_ms": 115.72416,
+          "decompress_ms": 5.441471,
+          "compress_batch_p95_ms": 4.484864,
+          "compress_batch_max_ms": 31.148489,
+          "decompress_batch_p95_ms": 0.22651,
+          "decompress_batch_max_ms": 1.066401,
+          "reduction_vs_zstd3_pct": 8.246124525669169
+        },
+        {
+          "codec": "brotli-11",
+          "aggregate_payload_bytes": 49625,
+          "exact_roundtrip": true,
+          "compress_ms": 1551.771668,
+          "decompress_ms": 9.788179,
+          "compress_batch_p95_ms": 16.224928,
+          "compress_batch_max_ms": 353.237404,
+          "decompress_batch_p95_ms": 0.20995,
+          "decompress_batch_max_ms": 3.219071,
+          "reduction_vs_zstd3_pct": 15.556349652015587
+        },
+        {
+          "codec": "lzma-6-independent",
+          "aggregate_payload_bytes": 60091,
+          "exact_roundtrip": true,
+          "compress_ms": 1431.141861,
+          "decompress_ms": 106.536168,
+          "compress_batch_p95_ms": 32.515609,
+          "compress_batch_max_ms": 89.534627,
+          "decompress_batch_p95_ms": 0.985602,
+          "decompress_batch_max_ms": 43.818912,
+          "reduction_vs_zstd3_pct": -2.2529650994605817
+        }
+      ]
+    },
+    {
+      "file": "1794290601913-00db01fffe2b8470-000016d2-00000000-36f5e603825dcbf4-e34be660.scpr",
+      "direction": "c2s",
+      "records": 928,
+      "first_ns": 40069178719,
+      "last_ns": 116404133288,
+      "raw_bytes": 26624,
+      "raw_sha256": "91ddd77d3a34e4a9db206bcef1b559774c8fb1257e42360f702302e7c1b90bd4",
+      "type_bytes": {
+        "neb:aggregate": 26624
+      },
+      "results": [
+        {
+          "codec": "zstd-3",
+          "aggregate_payload_bytes": 19970,
+          "exact_roundtrip": true,
+          "compress_ms": 8.02319,
+          "decompress_ms": 2.764401,
+          "compress_batch_p95_ms": 0.006993,
+          "compress_batch_max_ms": 4.312743,
+          "decompress_batch_p95_ms": 0.002024,
+          "decompress_batch_max_ms": 0.615723,
+          "reduction_vs_zstd3_pct": 0.0
+        },
+        {
+          "codec": "zstd-6",
+          "aggregate_payload_bytes": 20156,
+          "exact_roundtrip": true,
+          "compress_ms": 7.14523,
+          "decompress_ms": 1.054445,
+          "compress_batch_p95_ms": 0.007885,
+          "compress_batch_max_ms": 1.79772,
+          "decompress_batch_p95_ms": 0.001863,
+          "decompress_batch_max_ms": 0.488408,
+          "reduction_vs_zstd3_pct": -0.9313970956434652
+        },
+        {
+          "codec": "zstd-9",
+          "aggregate_payload_bytes": 20090,
+          "exact_roundtrip": true,
+          "compress_ms": 35.324052,
+          "decompress_ms": 2.92192,
+          "compress_batch_p95_ms": 0.023815,
+          "compress_batch_max_ms": 10.672902,
+          "decompress_batch_p95_ms": 0.003968,
+          "decompress_batch_max_ms": 1.775238,
+          "reduction_vs_zstd3_pct": -0.6009013520280421
+        },
+        {
+          "codec": "brotli-4",
+          "aggregate_payload_bytes": 23165,
+          "exact_roundtrip": true,
+          "compress_ms": 45.757958,
+          "decompress_ms": 38.483125,
+          "compress_batch_p95_ms": 0.055163,
+          "compress_batch_max_ms": 12.002101,
+          "decompress_batch_p95_ms": 0.012854,
+          "decompress_batch_max_ms": 17.531356,
+          "reduction_vs_zstd3_pct": -15.99899849774662
+        },
+        {
+          "codec": "brotli-6",
+          "aggregate_payload_bytes": 21737,
+          "exact_roundtrip": true,
+          "compress_ms": 9.401494,
+          "decompress_ms": 2.0103,
+          "compress_batch_p95_ms": 0.044522,
+          "compress_batch_max_ms": 0.860849,
+          "decompress_batch_p95_ms": 0.009448,
+          "decompress_batch_max_ms": 0.062235,
+          "reduction_vs_zstd3_pct": -8.84827240861292
+        },
+        {
+          "codec": "brotli-9",
+          "aggregate_payload_bytes": 21781,
+          "exact_roundtrip": true,
+          "compress_ms": 201.15005,
+          "decompress_ms": 19.373691,
+          "compress_batch_p95_ms": 2.405249,
+          "compress_batch_max_ms": 20.338691,
+          "decompress_batch_p95_ms": 0.040065,
+          "decompress_batch_max_ms": 4.621958,
+          "reduction_vs_zstd3_pct": -9.068602904356535
+        },
+        {
+          "codec": "brotli-11",
+          "aggregate_payload_bytes": 23580,
+          "exact_roundtrip": true,
+          "compress_ms": 1409.673161,
+          "decompress_ms": 41.351031,
+          "compress_batch_p95_ms": 12.898578,
+          "compress_batch_max_ms": 31.086854,
+          "decompress_batch_p95_ms": 0.059912,
+          "decompress_batch_max_ms": 9.124615,
+          "reduction_vs_zstd3_pct": -18.077115673510267
+        },
+        {
+          "codec": "lzma-6-independent",
+          "aggregate_payload_bytes": 51690,
+          "exact_roundtrip": true,
+          "compress_ms": 2693.974636,
+          "decompress_ms": 43.168763,
+          "compress_batch_p95_ms": 16.532739,
+          "compress_batch_max_ms": 46.942586,
+          "decompress_batch_p95_ms": 0.226462,
+          "decompress_batch_max_ms": 10.234366,
+          "reduction_vs_zstd3_pct": -158.8382573860791
+        }
+      ]
+    },
+    {
+      "file": "1794290721646-00db01fffe2b8470-000016d2-00000001-175114dbba5fa356-5d7aeb51.scpr",
+      "direction": "s2c",
+      "records": 532,
+      "first_ns": 4172558149,
+      "last_ns": 57929979389,
+      "raw_bytes": 140168,
+      "raw_sha256": "73cd5181e3e72f2ad7e4a0295d5f8c4c830a309956502f09346d38c7c073f5cf",
+      "type_bytes": {
+        "neb:aggregate": 140168
+      },
+      "results": [
+        {
+          "codec": "zstd-3",
+          "aggregate_payload_bytes": 28498,
+          "exact_roundtrip": true,
+          "compress_ms": 0.978951,
+          "decompress_ms": 0.357657,
+          "compress_batch_p95_ms": 0.040286,
+          "compress_batch_max_ms": 0.313463,
+          "decompress_batch_p95_ms": 0.007393,
+          "decompress_batch_max_ms": 0.089847,
+          "reduction_vs_zstd3_pct": 0.0
+        },
+        {
+          "codec": "zstd-6",
+          "aggregate_payload_bytes": 27447,
+          "exact_roundtrip": true,
+          "compress_ms": 2.849209,
+          "decompress_ms": 0.336191,
+          "compress_batch_p95_ms": 0.04269,
+          "compress_batch_max_ms": 1.18979,
+          "decompress_batch_p95_ms": 0.006933,
+          "decompress_batch_max_ms": 0.083816,
+          "reduction_vs_zstd3_pct": 3.6879781037265773
+        },
+        {
+          "codec": "zstd-9",
+          "aggregate_payload_bytes": 27217,
+          "exact_roundtrip": true,
+          "compress_ms": 5.36772,
+          "decompress_ms": 0.470378,
+          "compress_batch_p95_ms": 0.115304,
+          "compress_batch_max_ms": 2.458929,
+          "decompress_batch_p95_ms": 0.051866,
+          "decompress_batch_max_ms": 0.13409,
+          "reduction_vs_zstd3_pct": 4.495052284370833
+        },
+        {
+          "codec": "brotli-4",
+          "aggregate_payload_bytes": 28296,
+          "exact_roundtrip": true,
+          "compress_ms": 6.777944,
+          "decompress_ms": 2.533604,
+          "compress_batch_p95_ms": 0.874164,
+          "compress_batch_max_ms": 1.432743,
+          "decompress_batch_p95_ms": 0.046546,
+          "decompress_batch_max_ms": 1.369575,
+          "reduction_vs_zstd3_pct": 0.7088216716962594
+        },
+        {
+          "codec": "brotli-6",
+          "aggregate_payload_bytes": 26570,
+          "exact_roundtrip": true,
+          "compress_ms": 6.460762,
+          "decompress_ms": 1.3252,
+          "compress_batch_p95_ms": 0.149507,
+          "compress_batch_max_ms": 1.640719,
+          "decompress_batch_p95_ms": 0.094957,
+          "decompress_batch_max_ms": 0.185334,
+          "reduction_vs_zstd3_pct": 6.765387044704892
+        },
+        {
+          "codec": "brotli-9",
+          "aggregate_payload_bytes": 26952,
+          "exact_roundtrip": true,
+          "compress_ms": 84.415598,
+          "decompress_ms": 2.155942,
+          "compress_batch_p95_ms": 1.82473,
+          "compress_batch_max_ms": 29.031565,
+          "decompress_batch_p95_ms": 0.223856,
+          "decompress_batch_max_ms": 0.438816,
+          "reduction_vs_zstd3_pct": 5.4249421012000845
+        },
+        {
+          "codec": "brotli-11",
+          "aggregate_payload_bytes": 25200,
+          "exact_roundtrip": true,
+          "compress_ms": 511.859141,
+          "decompress_ms": 3.671877,
+          "compress_batch_p95_ms": 13.003041,
+          "compress_batch_max_ms": 154.762953,
+          "decompress_batch_p95_ms": 0.196665,
+          "decompress_batch_max_ms": 1.140119,
+          "reduction_vs_zstd3_pct": 11.572741946803285
+        },
+        {
+          "codec": "lzma-6-independent",
+          "aggregate_payload_bytes": 30098,
+          "exact_roundtrip": true,
+          "compress_ms": 360.713978,
+          "decompress_ms": 9.026897,
+          "compress_batch_p95_ms": 14.189046,
+          "compress_batch_max_ms": 23.084335,
+          "decompress_batch_p95_ms": 0.476506,
+          "decompress_batch_max_ms": 2.889088,
+          "reduction_vs_zstd3_pct": -5.614429082742649
+        }
+      ]
+    },
+    {
+      "file": "1794290721646-00db01fffe2b8470-000016d2-00000001-175114dbba5fa356-5d7aeb51.scpr",
+      "direction": "c2s",
+      "records": 703,
+      "first_ns": 1454830277,
+      "last_ns": 58142124737,
+      "raw_bytes": 33520,
+      "raw_sha256": "d0296f5deb17f68dd11456f71541351c95e401e1a74aece81b245c44c988477c",
+      "type_bytes": {
+        "neb:aggregate": 33520
+      },
+      "results": [
+        {
+          "codec": "zstd-3",
+          "aggregate_payload_bytes": 25624,
+          "exact_roundtrip": true,
+          "compress_ms": 2.037622,
+          "decompress_ms": 0.936529,
+          "compress_batch_p95_ms": 0.00512,
+          "compress_batch_max_ms": 0.068407,
+          "decompress_batch_p95_ms": 0.001682,
+          "decompress_batch_max_ms": 0.200071,
+          "reduction_vs_zstd3_pct": 0.0
+        },
+        {
+          "codec": "zstd-6",
+          "aggregate_payload_bytes": 26227,
+          "exact_roundtrip": true,
+          "compress_ms": 3.175192,
+          "decompress_ms": 0.747874,
+          "compress_batch_p95_ms": 0.006792,
+          "compress_batch_max_ms": 0.352055,
+          "decompress_batch_p95_ms": 0.001653,
+          "decompress_batch_max_ms": 0.017061,
+          "reduction_vs_zstd3_pct": -2.3532625663440525
+        },
+        {
+          "codec": "zstd-9",
+          "aggregate_payload_bytes": 26192,
+          "exact_roundtrip": true,
+          "compress_ms": 4.84072,
+          "decompress_ms": 0.832618,
+          "compress_batch_p95_ms": 0.010709,
+          "compress_batch_max_ms": 1.120471,
+          "decompress_batch_p95_ms": 0.002705,
+          "decompress_batch_max_ms": 0.025627,
+          "reduction_vs_zstd3_pct": -2.2166718701217607
+        },
+        {
+          "codec": "brotli-4",
+          "aggregate_payload_bytes": 30630,
+          "exact_roundtrip": true,
+          "compress_ms": 12.653545,
+          "decompress_ms": 2.696268,
+          "compress_batch_p95_ms": 0.030768,
+          "compress_batch_max_ms": 1.195321,
+          "decompress_batch_p95_ms": 0.009248,
+          "decompress_batch_max_ms": 0.113872,
+          "reduction_vs_zstd3_pct": -19.536372151108335
+        },
+        {
+          "codec": "brotli-6",
+          "aggregate_payload_bytes": 28796,
+          "exact_roundtrip": true,
+          "compress_ms": 16.138151,
+          "decompress_ms": 2.722643,
+          "compress_batch_p95_ms": 0.040114,
+          "compress_batch_max_ms": 2.235905,
+          "decompress_batch_p95_ms": 0.009828,
+          "decompress_batch_max_ms": 0.152243,
+          "reduction_vs_zstd3_pct": -12.379019669060256
+        },
+        {
+          "codec": "brotli-9",
+          "aggregate_payload_bytes": 28799,
+          "exact_roundtrip": true,
+          "compress_ms": 45.573662,
+          "decompress_ms": 4.331674,
+          "compress_batch_p95_ms": 0.191787,
+          "compress_batch_max_ms": 1.193819,
+          "decompress_batch_p95_ms": 0.012012,
+          "decompress_batch_max_ms": 0.137696,
+          "reduction_vs_zstd3_pct": -12.390727443022167
+        },
+        {
+          "codec": "brotli-11",
+          "aggregate_payload_bytes": 31729,
+          "exact_roundtrip": true,
+          "compress_ms": 819.269724,
+          "decompress_ms": 18.182994,
+          "compress_batch_p95_ms": 3.866265,
+          "compress_batch_max_ms": 18.544138,
+          "decompress_batch_p95_ms": 0.043572,
+          "decompress_batch_max_ms": 3.553332,
+          "reduction_vs_zstd3_pct": -23.82532001248829
+        },
+        {
+          "codec": "lzma-6-independent",
+          "aggregate_payload_bytes": 64365,
+          "exact_roundtrip": true,
+          "compress_ms": 2628.826338,
+          "decompress_ms": 41.15302,
+          "compress_batch_p95_ms": 11.472949,
+          "compress_batch_max_ms": 34.773645,
+          "decompress_batch_p95_ms": 0.092873,
+          "decompress_batch_max_ms": 4.719521,
+          "reduction_vs_zstd3_pct": -151.19029035279425
+        }
+      ]
+    }
+  ],
+  "measurement": "Aggregate payload: boolean + optional raw-size VarInt + compressed/raw body. No cache credit, outer wrapper, TCP/IP, JVM/JNI or Android timing.",
+  "versions": {
+    "zstandard": "0.25.0",
+    "zstd": [
+      1,
+      5,
+      7
+    ],
+    "brotli": "1.2.0"
+  }
+}

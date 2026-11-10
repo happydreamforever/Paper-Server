@@ -1,0 +1,2 @@
+zstandard==0.25.0
+Brotli==1.2.0
