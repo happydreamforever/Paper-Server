@@ -19,7 +19,7 @@ Server, from Paper-Server (separate invocations):
 ```powershell
 .\gradlew.bat applyPatches --no-daemon --no-configuration-cache
 .\gradlew.bat :network-compression:jar --no-daemon --no-configuration-cache
-Copy-Item .\network-compression\build\libs\solecraft-network-compression-1.0.3.jar .\run\plugins\ -Force
+Copy-Item .\network-compression\build\libs\solecraft-network-compression-1.0.4.jar .\run\plugins\ -Force
 ```
 
 Stop the server before replacing its plugin. Keep exactly one version of this plugin in plugins.

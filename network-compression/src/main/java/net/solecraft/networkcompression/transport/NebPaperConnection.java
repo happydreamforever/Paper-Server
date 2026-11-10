@@ -34,6 +34,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String NAME = "solecraft-neb";
     public static final String AGGREGATE = "neb:packet_aggregation_packet";
     public static final String HELLO = "neb:paper_handshake";
+    public static final String EARLY_CAPABILITY = "neb:early_transport_v1";
+    static final int MAX_INITIAL_BYTES = 16 * 1024 * 1024;
+    static final int MAX_INITIAL_PACKETS = 4096;
+    private static final Set<String> EARLY_CONTROLS = Set.of("minecraft:register", HELLO,
+        "neb:dictionary_sync", "neb:index_sync");
     public static final int MAX_C2S_RAW = 16 * 1024;
     private static final Set<String> BARRIERS = Set.of("minecraft:bundle", "minecraft:bundle_delimiter",
         "minecraft:login", "minecraft:respawn", "minecraft:disconnect",
@@ -47,10 +52,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
 
         String key() { return name().toLowerCase(Locale.ROOT); }
     }
-    public record Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis) {
+    public record Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis,
+                          int initialTerrainWaitMillis) {
+        public Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis) {
+            this(diagnostics, chunkDetails, summarySeconds, batchWaitMillis, 15000);
+        }
         public Options {
             summarySeconds = Math.max(1, Math.min(60, summarySeconds));
             batchWaitMillis = Math.max(1, Math.min(50, batchWaitMillis));
+            initialTerrainWaitMillis = Math.max(1000, Math.min(60000, initialTerrainWaitMillis));
         }
     }
     private final Options options;
@@ -86,6 +96,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private int detailRecords;
     private boolean waitingNotice;
     private final long[] summarySamples = new long[10];
+    private record HeldPacket(ByteBuf bytes, ChannelPromise promise) {}
+    private final ArrayDeque<HeldPacket> initialTerrain = new ArrayDeque<>();
+    private boolean earlyCapable, initialGateFinished;
+    private int initialTerrainBytes;
+    private long initialWaitStarted, initialWaitNanos;
+    private int initialHeldPackets;
+    private io.netty.util.concurrent.ScheduledFuture<?> initialTerrainTimeout;
 
     private NebPaperConnection(ServerGamePacketListenerImpl listener, ServerLevel world, Options options) {
         this.listener = listener; this.world = world; this.options = options;
@@ -94,8 +111,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         GameProtocols.SERVERBOUND_TEMPLATE.details().listPackets((type, id) -> inboundIds.put(type.id().toString(), id));
     }
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options) {
+        return install(listener, options, false);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
+        handler.earlyCapable = earlyCapable;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -110,6 +131,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             handler.sendPayload(HELLO, out -> { out.writeVarInt(1); out.writeLong(handler.nonce); out.writeBoolean(false); out.writeUtf(handler.serverId, 128); });
             handler.networkLog("neb_offer", true, out -> {
                 out.addProperty("protocol", 1); out.addProperty("cache_namespace", handler.serverId);
+                out.addProperty("early_transport_capable", earlyCapable);
+                out.addProperty("initial_terrain_timeout_ms", options.initialTerrainWaitMillis());
             });
         });
         return handler;
@@ -155,6 +178,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         String type;
         try { type = outboundTypes.get(VarInt.read(copy)); }
         catch (RuntimeException invalid) { flushPending(); ctx.write(message, promise); return; }
+        if (holdInitialTerrain(source, type, promise)) return;
         recordPacket("original_packet_with_id", "s2c", type, source);
         boolean chunkPacket = "minecraft:level_chunk_with_light".equals(type);
         if (chunkPacket) {
@@ -232,6 +256,71 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             flushTask = null;
             try { flushPending(); ctx.flush(); } catch (RuntimeException failure) { fail(failure); }
         }, options.batchWaitMillis(), TimeUnit.MILLISECONDS);
+    }
+    /** Starts at the first chunk-batch boundary; gameplay ordering stays intact.
+     * The client must advertise support during configuration, before join. */
+    private boolean holdInitialTerrain(ByteBuf source, String type, ChannelPromise promise) {
+        if (!earlyCapable || initialGateFinished || enabled) return false;
+        // Keep connection liveness independent of client initialization latency.
+        if ("minecraft:keep_alive".equals(type)) return false;
+        // Dictionary/index are sent through Connection.send after terrain may
+        // already be queued. They must bypass the gate to make ACK possible.
+        if ("minecraft:custom_payload".equals(type)) {
+            var payload = new FriendlyByteBuf(source.duplicate());
+            try {
+                payload.readVarInt();
+                if (EARLY_CONTROLS.contains(payload.readIdentifier().toString())) return false;
+            } catch (RuntimeException invalid) { /* Preserve malformed opaque data in order. */ }
+        }
+        if (Set.of("minecraft:disconnect", "minecraft:start_configuration", "minecraft:transfer").contains(type == null ? "" : type)) {
+            releaseInitialTerrain("protocol_transition");
+            return false;
+        }
+        if (initialWaitStarted == 0) {
+            // Hold an opening bundle too: otherwise a terrain packet inside it
+            // could delay the closing delimiter and trap our handshake in the
+            // client's vanilla PacketBundler until the timeout.
+            if (!"minecraft:chunk_batch_start".equals(type) && !"minecraft:level_chunk_with_light".equals(type)
+                && !"minecraft:bundle_delimiter".equals(type)) return false;
+            initialWaitStarted = System.nanoTime();
+            initialTerrainTimeout = context.executor().schedule(() -> {
+                try { releaseInitialTerrain("timeout"); context.flush(); }
+                catch (RuntimeException failure) { fail(failure); }
+            }, options.initialTerrainWaitMillis(), TimeUnit.MILLISECONDS);
+            networkLog("neb_initial_terrain_wait", true, out -> out.addProperty("timeout_ms", options.initialTerrainWaitMillis()));
+        }
+        int bytes = source.readableBytes();
+        if (initialTerrain.size() >= MAX_INITIAL_PACKETS || bytes > MAX_INITIAL_BYTES - initialTerrainBytes) {
+            releaseInitialTerrain("queue_limit");
+            return false;
+        }
+        // Transfer ownership of the encoded packet; do not retain or copy it.
+        initialTerrain.addLast(new HeldPacket(source, promise));
+        initialTerrainBytes += bytes;
+        initialHeldPackets++;
+        return true;
+    }
+    private void releaseInitialTerrain(String reason) {
+        if (initialGateFinished) return;
+        initialGateFinished = true;
+        if (initialTerrainTimeout != null) initialTerrainTimeout.cancel(false);
+        if (initialWaitStarted != 0) initialWaitNanos = System.nanoTime() - initialWaitStarted;
+        networkLog("neb_initial_terrain_released", true, out -> {
+            out.addProperty("reason", reason); out.addProperty("wait_ms", initialWaitNanos / 1_000_000.0);
+            out.addProperty("held_packets", initialTerrain.size()); out.addProperty("held_bytes", initialTerrainBytes);
+            out.addProperty("compressed_release", enabled);
+        });
+        while (!initialTerrain.isEmpty() && !closed) {
+            HeldPacket held = initialTerrain.removeFirst();
+            initialTerrainBytes -= held.bytes().readableBytes();
+            try { write(context, held.bytes(), held.promise()); }
+            catch (Exception failure) {
+                if (held.bytes().refCnt() > 0) held.bytes().release();
+                held.promise().tryFailure(failure);
+                fail(failure);
+                break;
+            }
+        }
     }
     private void recordFullChunk(FullChunkReason reason, ByteBuf body) {
         fullChunkPackets++;
@@ -346,6 +435,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     LOGGER.info("[neb-paper] {} enabled NEB 1.21.11 batching, Zstd and persistent chunk cache", listener.player.getScoreboardName());
                     networkLog("neb_enabled", true, out -> {
                         out.addProperty("cache_filter_present", bloom != null); out.addProperty("compression", "zstd"); out.addProperty("batch_wait_ms", options.batchWaitMillis());
+                        out.addProperty("early_transport_capable", earlyCapable);
+                        out.addProperty("initial_terrain_queued_packets", initialTerrain.size());
                         var checkpoint = NetworkLoggingService.wireSnapshot(listener.connection.channel);
                         out.addProperty("wire_checkpoint_available", checkpoint != null);
                         if (checkpoint != null) {
@@ -353,6 +444,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                             out.addProperty("framed_game_rx_bytes_at_activation", checkpoint.rxBytes());
                         }
                     });
+                    if (earlyCapable) {
+                        releaseInitialTerrain("transport_ready");
+                        context.flush();
+                    }
                 }
             } else if (negotiated && type.equals("neb:chunk_cache_manifest")) {
                 int size = data.readVarInt();
@@ -525,6 +620,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (closed) return;
         logSummary("neb_closed");
         closed = true; enabled = false;
+        if (initialTerrainTimeout != null) initialTerrainTimeout.cancel(false);
+        while (!initialTerrain.isEmpty()) {
+            HeldPacket held = initialTerrain.removeFirst();
+            held.bytes().release(); held.promise().tryFailure(new ClosedChannelException());
+        }
+        initialTerrainBytes = 0;
         if (flushTask != null) flushTask.cancel(false);
         if (logTask != null) logTask.cancel(false);
         pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null;
@@ -573,6 +674,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         out.addProperty("total_normalized", totalNormalized); out.add("chunk_full_reasons", reasons);
         out.addProperty("pending_references", references.size()); out.addProperty("offered_references", references.size());
         out.addProperty("reference_tracking", "offered chunks retained for miss recovery; no success ACK expected");
+        out.addProperty("early_transport_capable", earlyCapable);
+        out.addProperty("initial_terrain_waiting_packets", initialTerrain.size());
+        out.addProperty("initial_terrain_waiting_bytes", initialTerrainBytes);
+        out.addProperty("initial_terrain_held_packets", initialHeldPackets);
+        out.addProperty("initial_terrain_wait_ms", initialWaitNanos / 1_000_000.0);
         return out;
     }
     private void logSummary(String action) {

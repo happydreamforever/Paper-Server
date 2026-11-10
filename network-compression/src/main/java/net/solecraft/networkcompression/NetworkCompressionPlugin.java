@@ -33,7 +33,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         options = new NebPaperConnection.Options(getConfig().getBoolean("diagnostics.enabled", true),
             getConfig().getBoolean("diagnostics.chunk-details", false),
             getConfig().getInt("diagnostics.summary-interval-seconds", 10),
-            getConfig().getInt("transport.batch-wait-ms", 20));
+            getConfig().getInt("transport.batch-wait-ms", 20),
+            getConfig().getInt("transport.initial-terrain-wait-ms", 15000));
         transportEnabled = getConfig().getBoolean("transport.enabled", true)
             && !Boolean.getBoolean("solecraft.neb.disabled");
         if (!getServer().getMinecraftVersion().equals("1.21.11")) {
@@ -76,7 +77,9 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
         NebPaperConnection previous = connections.remove(player.getUniqueId());
         if (previous != null) previous.close();
-        NebPaperConnection installed = NebPaperConnection.install(listener, options);
+        boolean earlyCapable = getConfig().getBoolean("transport.early-terrain-gate", true)
+            && player.getListeningPluginChannels().contains(NebPaperConnection.EARLY_CAPABILITY);
+        NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable);
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 

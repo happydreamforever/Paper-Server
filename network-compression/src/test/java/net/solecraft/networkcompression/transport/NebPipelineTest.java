@@ -91,6 +91,124 @@ class NebPipelineTest {
         try { assertNotEquals(customId, VarInt.read(packet)); } finally { packet.release(); }
         assertFalse(handler.isEnabled());
     }
+    private void installEarly() {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20, 1000), true);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+    }
+    private Packet<?> readVanilla() {
+        ByteBuf output = channel.readOutbound(); assertNotNull(output);
+        try {
+            return GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY))
+                .codec().decode(new RegistryFriendlyByteBuf(output, RegistryAccess.EMPTY));
+        } finally { output.release(); }
+    }
+    @Test void capableColdJoinHoldsWholeChunkBatchUntilCompressionReady() throws Exception {
+        installEarly(); Payload hello = readOutbound();
+        var chunk = heightmapChunk(false, 0);
+        channel.writeOutbound(ClientboundChunkBatchStartPacket.INSTANCE);
+        channel.writeOutbound(chunk);
+        channel.writeOutbound(new ClientboundChunkBatchFinishedPacket(1));
+        assertNull(channel.readOutbound());
+        assertEquals(1, chunk.refCnt());
+        assertEquals(3, handler.chunkDiagnostics().get("initial_terrain_waiting_packets").getAsInt());
+        enable(hello);
+        assertInstanceOf(ClientboundChunkBatchStartPacket.class, readVanilla());
+        Payload aggregate = readOutbound(); assertEquals(NebPaperConnection.AGGREGATE, aggregate.type());
+        var data = new FriendlyByteBuf(Unpooled.wrappedBuffer(aggregate.data()));
+        try (var decoder = new NebCompression()) {
+            assertTrue(data.readBoolean()); int length = data.readVarInt();
+            byte[] encoded = new byte[data.readableBytes()]; data.readBytes(encoded);
+            var raw = new FriendlyByteBuf(Unpooled.wrappedBuffer(decoder.decompress(encoded, length)));
+            try {
+                assertEquals("minecraft:level_chunk_with_light", new NebIndex().read(raw));
+                int size = raw.readVarInt(); assertEquals(size, raw.readableBytes());
+            } finally { raw.release(); }
+        } finally { data.release(); }
+        assertInstanceOf(ClientboundChunkBatchFinishedPacket.class, readVanilla());
+        assertEquals(0, chunk.refCnt());
+        assertEquals(0, handler.chunkDiagnostics().getAsJsonObject("chunk_full_reasons").get("pre_activation").getAsInt());
+        assertEquals(1, metric("full")); assertNull(channel.readOutbound());
+    }
+    @Test void capableWarmJoinCanReferenceItsFirstQueuedChunk() throws Exception {
+        installEarly(); Payload hello = readOutbound();
+        byte[] snapshot = {0, 5, 6, 7};
+        channel.writeOutbound(encodedChunk(2, 3, snapshot)); assertNull(channel.readOutbound());
+        FriendlyByteBuf bytes = new FriendlyByteBuf(Unpooled.wrappedBuffer(hello.data()));
+        long nonce;
+        try { bytes.readVarInt(); nonce = bytes.readLong(); } finally { bytes.release(); }
+        receive(NebPaperConnection.HELLO, out -> { out.writeVarInt(1); out.writeLong(nonce); out.writeBoolean(true); });
+        readOutbound(); readOutbound();
+        var bloom = com.google.common.hash.BloomFilter.create(com.google.common.hash.Funnels.longFunnel(), 16384, .01);
+        bloom.put(NebPaperConnection.snapshotHash(snapshot));
+        var bloomBytes = new java.io.ByteArrayOutputStream(); bloom.writeTo(bloomBytes);
+        receive("neb:chunk_cache_manifest", out -> { out.writeVarInt(bloomBytes.size()); out.writeBytes(bloomBytes.toByteArray()); });
+        receive("neb:ack", out -> {});
+        assertEquals("neb:chunk_hash", readOutbound().type());
+        assertEquals(0, handler.chunkDiagnostics().get("chunk_full_total").getAsInt());
+        assertEquals(0, handler.chunkDiagnostics().get("initial_terrain_waiting_bytes").getAsInt());
+    }
+    @Test void earlyTimeoutFallsBackInOrderAndKeepAliveNeverWaits() throws Exception {
+        installEarly(); readOutbound();
+        channel.writeOutbound(ClientboundChunkBatchStartPacket.INSTANCE);
+        channel.writeOutbound(heightmapChunk(false, 0));
+        channel.writeOutbound(new ClientboundChunkBatchFinishedPacket(1));
+        channel.writeOutbound(new ClientboundKeepAlivePacket(9));
+        assertInstanceOf(ClientboundKeepAlivePacket.class, readVanilla());
+        channel.advanceTimeBy(1001, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        assertInstanceOf(ClientboundChunkBatchStartPacket.class, readVanilla());
+        assertInstanceOf(ClientboundLevelChunkWithLightPacket.class, readVanilla());
+        assertInstanceOf(ClientboundChunkBatchFinishedPacket.class, readVanilla());
+        assertFalse(handler.isEnabled());
+        assertEquals(1, handler.chunkDiagnostics().getAsJsonObject("chunk_full_reasons").get("pre_activation").getAsInt());
+        channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false));
+        assertInstanceOf(ClientboundSetTimePacket.class, readVanilla());
+        assertNull(channel.readOutbound());
+    }
+    @Test void closingDuringEarlyWaitReleasesBuffersAndFailsPromises() {
+        installEarly(); readOutbound();
+        ByteBuf chunk = encodedChunk(1, 2, new byte[]{0});
+        var promise = channel.newPromise();
+        channel.pipeline().writeAndFlush(chunk, promise);
+        assertFalse(promise.isDone());
+        channel.close(); channel.runPendingTasks();
+        assertEquals(0, chunk.refCnt()); assertTrue(promise.isDone()); assertFalse(promise.isSuccess());
+    }
+    @Test void earlyQueueLimitFallsBackWithoutLosingTheTriggeringPacket() {
+        installEarly(); readOutbound();
+        channel.writeOutbound(ClientboundChunkBatchStartPacket.INSTANCE);
+        ByteBuf large = Unpooled.buffer(NebPaperConnection.MAX_INITIAL_BYTES + 1).writeZero(NebPaperConnection.MAX_INITIAL_BYTES + 1);
+        channel.writeOutbound(large);
+        assertInstanceOf(ClientboundChunkBatchStartPacket.class, readVanilla());
+        ByteBuf output = channel.readOutbound(); assertNotNull(output);
+        try { assertEquals(NebPaperConnection.MAX_INITIAL_BYTES + 1, output.readableBytes()); }
+        finally { output.release(); }
+        assertEquals(0, handler.chunkDiagnostics().get("initial_terrain_waiting_packets").getAsInt());
+        assertFalse(handler.isEnabled());
+    }
+    @Test void earlyWaitDoesNotTrapHandshakeInsideAnOpenBundle() throws Exception {
+        installEarly(); Payload hello = readOutbound();
+        var delimiters = bundleDelimiters();
+        channel.writeOutbound(delimiters.getFirst());
+        channel.writeOutbound(heightmapChunk(false, 0));
+        channel.writeOutbound(delimiters.getLast());
+        assertNull(channel.readOutbound());
+        enable(hello);
+        assertInstanceOf(ClientboundBundleDelimiterPacket.class, readVanilla());
+        assertInstanceOf(ClientboundLevelChunkWithLightPacket.class, readVanilla());
+        assertInstanceOf(ClientboundBundleDelimiterPacket.class, readVanilla());
+        assertEquals(0, handler.chunkDiagnostics().getAsJsonObject("chunk_full_reasons").get("pre_activation").getAsInt());
+        assertNull(channel.readOutbound());
+    }
+    @Test void ackBeforeFirstTerrainNeverStartsAWait() throws Exception {
+        installEarly(); enable();
+        channel.writeOutbound(heightmapChunk(false, 0));
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        assertEquals(NebPaperConnection.AGGREGATE, readOutbound().type());
+        assertEquals(0, handler.chunkDiagnostics().get("initial_terrain_held_packets").getAsInt());
+    }
     @Test void invalidHandshakeCannotActivateCompression() {
         readOutbound(); receive(NebPaperConnection.HELLO, out -> { out.writeVarInt(2); out.writeLong(0); out.writeBoolean(true); });
         receive("neb:ack", out -> {}); assertFalse(handler.isEnabled()); assertNull(channel.readOutbound());
