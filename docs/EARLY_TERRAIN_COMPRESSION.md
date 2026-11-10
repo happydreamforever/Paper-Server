@@ -1,7 +1,7 @@
 # Compress the first terrain download
 
-Both repositories use `feature/network-compression`. Install server plugin 1.0.4
-and client mod `1.21.11-2+solecraft.6` (bundled by the APK build).
+Both repositories use `feature/network-compression`. Install server plugin 1.0.5
+and client mod `1.21.11-2+solecraft.7` (bundled by the APK build).
 
 Previously, terrain could stream with normal Minecraft compression while the
 PLAY-phase NEB handshake was still running. The new client initializes native
@@ -71,7 +71,7 @@ From Paper-Server (two separate Gradle invocations):
 ```
 
 Remove the older `solecraft-network-compression-*.jar` from `run\plugins` and copy
-`network-compression\build\libs\solecraft-network-compression-1.0.4.jar` into that
+`network-compression\build\libs\solecraft-network-compression-1.0.5.jar` into that
 folder. Keep only one version. Use the existing server launcher and server jar;
 the feature is in the plugin and does not require new Minecraft core patches.
 
@@ -124,11 +124,11 @@ data distribution. Actual savings require this Windows test.
 
 ## Verification before publication
 
-The server module's 52 tests and the client mod's 34 tests passed. New coverage
+The server module's 58 tests and the client mod's 39 tests passed. New coverage
 includes cold and warm first-chunk delivery, ACK before terrain, timeout and
 queue-limit fallback, keep-alive delivery, bundle ordering, buffer/promise cleanup
 on close, and the exact standard channel-registration payload. Existing protocol
 transition and independent-connection tests also remain passing.
 
-Plugin 1.0.4 and the remapped/bundled solecraft.6 mod built successfully. The full
+Plugin 1.0.5 and the remapped/bundled solecraft.7 mod built successfully. The full
 Android release APK and Windows/LDPlayer runtime behavior were not tested here.

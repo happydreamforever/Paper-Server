@@ -1,0 +1,38 @@
+{
+  "measurement": "Counterfactual framed bytes, not observed deployment savings. Payload, batch timing and packet counts unchanged; excludes TCP/IP.",
+  "threshold_assumption": 128,
+  "files": [
+    {
+      "file": "1794297204362-00db01fffe2b8470-000019b2-00000000-c55da6b0027a8aec-896257e1.scpr",
+      "sha256": "90dd68faa86e812e2ca94095a8b64e18b5e120c98d12a3dd9089c5e6691bd29d",
+      "results": {
+        "s2c": {
+          "aggregates": 453,
+          "identifier_bytes_avoided": 10872,
+          "framed_bytes_avoided": 10875
+        },
+        "c2s": {
+          "aggregates": 972,
+          "identifier_bytes_avoided": 23328,
+          "framed_bytes_avoided": 23328
+        }
+      }
+    },
+    {
+      "file": "1794297302415-00db01fffe2b8470-000019b2-00000001-dafa7a689a7c0d85-777cf933.scpr",
+      "sha256": "713621bb05f3304efe63ad45b48e780d78c398d26dc75d554f8651bc65ee54af",
+      "results": {
+        "s2c": {
+          "aggregates": 261,
+          "identifier_bytes_avoided": 6264,
+          "framed_bytes_avoided": 6264
+        },
+        "c2s": {
+          "aggregates": 613,
+          "identifier_bytes_avoided": 14712,
+          "framed_bytes_avoided": 14712
+        }
+      }
+    }
+  ]
+}

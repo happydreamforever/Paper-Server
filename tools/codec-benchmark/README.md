@@ -78,3 +78,22 @@ Primary API references: [Zstd compression API](https://python-zstandard.readthed
 [Google Brotli Python binding](https://github.com/google/brotli/tree/master/python).
 
 The first real-capture results are in [the 11.9.02 report](../../docs/NETWORK_COMPRESSION_11_9_02.md).
+
+## Compact-envelope projection
+
+To model only the legacy aggregate identifier changing to `neb:a`:
+
+```bash
+python3 tools/codec-benchmark/compact_envelope.py \
+  ../logs/11.9.03/device/packet-recordings/*.scpr \
+  --threshold 128 --output ../logs/11.9.03/compact-envelope-projection.json
+```
+
+This needs no compression bindings. It keeps packet IDs and all aggregate-body
+bytes, includes Minecraft frame-length changes, and counts only ordinary frames
+to avoid double counting. S2C uses the existing explicit outer-zlib bypass; C2S
+must be below the supplied live compression threshold or the tool rejects the
+model rather than inventing outer-zlib output. `--threshold -1` models disabled
+Minecraft compression. This is a counterfactual size calculation, not a measured
+new-build result. Phase rate projections additionally depend on action timing
+and capture/log clock alignment.

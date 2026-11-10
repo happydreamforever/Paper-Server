@@ -18,7 +18,7 @@ On Linux replace `.\gradlew.bat` with `bash gradlew`. Patching and compilation m
 be separate invocations. This module compiles against the checkout's mapped server
 classes, so its build also compiles Paper. It does not require the old NEB core patches.
 
-Install `build/libs/solecraft-network-compression-1.0.4.jar` from this module into
+Install `build/libs/solecraft-network-compression-1.0.5.jar` from this module into
 your stopped server's `plugins` folder, then restart. Paper resolves Zstd JNI 1.5.7-6
 through the plugin descriptor's library dependency on first start. No Paper/API classes
 are bundled in the plugin. Keep only one installed copy. The matching client mod,
@@ -113,3 +113,7 @@ GPL-3.0 NEB provenance/license are included under `src/main/resources/META-INF`.
 ## Initial terrain gate (1.0.4)
 
 Updated clients advertise `neb:early_transport_v1` in configuration after a native Zstd self-test. The server can hold initial terrain until the existing NEB ACK, with a bounded queue and timeout fallback; older/ordinary clients never wait. See [the early-terrain guide](../docs/EARLY_TERRAIN_COMPRESSION.md).
+
+## Compact aggregate envelopes (1.0.5)
+
+Updated peers negotiate protocol 2 and use `neb:a`, saving 24 identifier bytes per aggregate. Protocol 1, the inner index table, batching, Zstd contents and cache namespace remain compatible with old peers. See [COMPACT_NETWORK_HEADERS.md](../docs/COMPACT_NETWORK_HEADERS.md) for configuration and verification.

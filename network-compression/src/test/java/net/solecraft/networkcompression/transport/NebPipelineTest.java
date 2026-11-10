@@ -213,6 +213,91 @@ class NebPipelineTest {
         readOutbound(); receive(NebPaperConnection.HELLO, out -> { out.writeVarInt(2); out.writeLong(0); out.writeBoolean(true); });
         receive("neb:ack", out -> {}); assertFalse(handler.isEnabled()); assertNull(channel.readOutbound());
     }
+    private Payload installCompact() {
+        drainOutbound(); channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), true, true);
+        channel.runPendingTasks();
+        Payload registration = readOutbound(); assertEquals("minecraft:register", registration.type());
+        assertTrue(new String(registration.data(), java.nio.charset.StandardCharsets.UTF_8).contains("\0neb:a"));
+        return readOutbound();
+    }
+    private void negotiateCompact(Payload hello, int replyVersion) {
+        assertEquals(NebPaperConnection.HELLO, hello.type());
+        var data = new FriendlyByteBuf(Unpooled.wrappedBuffer(hello.data()));
+        long nonce;
+        try { assertEquals(2, data.readVarInt()); nonce = data.readLong(); assertFalse(data.readBoolean()); }
+        finally { data.release(); }
+        receive(NebPaperConnection.HELLO, out -> { out.writeVarInt(replyVersion); out.writeLong(nonce); out.writeBoolean(true); });
+        assertEquals("neb:dictionary_sync", readOutbound().type());
+        Payload index = readOutbound(); assertEquals("neb:index_sync", index.type());
+        var indexed = new FriendlyByteBuf(Unpooled.wrappedBuffer(index.data()));
+        try {
+            assertEquals(NebIndex.PAYLOADS.size(), indexed.readVarInt());
+            for (String type : NebIndex.PAYLOADS) assertEquals(type, indexed.readIdentifier().toString());
+            assertFalse(NebIndex.PAYLOADS.contains(NebPaperConnection.COMPACT_AGGREGATE));
+        } finally { indexed.release(); }
+        receive("neb:ack", out -> {}); assertTrue(handler.isEnabled());
+    }
+    private void receiveTickAggregate(String envelope) {
+        var raw = new FriendlyByteBuf(Unpooled.buffer());
+        try {
+            new NebIndex().write(raw, "minecraft:client_tick_end"); raw.writeVarInt(0);
+            byte[] body = ByteBufUtil.getBytes(raw);
+            receive(envelope, out -> { out.writeBoolean(false); out.writeBytes(body); });
+        } finally { raw.release(); }
+    }
+    @Test void compactModeDecodesUploadAndCompressesFirstQueuedChunk() throws Exception {
+        Payload hello = installCompact();
+        channel.writeOutbound(heightmapChunk(false, 0)); assertNull(channel.readOutbound());
+        negotiateCompact(hello, 2);
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        assertEquals(NebPaperConnection.COMPACT_AGGREGATE, readOutbound().type());
+        assertEquals(0, handler.chunkDiagnostics().getAsJsonObject("chunk_full_reasons").get("pre_activation").getAsInt());
+        receiveTickAggregate(NebPaperConnection.COMPACT_AGGREGATE);
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+        assertEquals(1, metric("inboundBatches"));
+    }
+    @Test void versionOneReplyDowngradesCompactOfferToLegacyBothDirections() {
+        negotiateCompact(installCompact(), 1);
+        channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false));
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        assertEquals(NebPaperConnection.AGGREGATE, readOutbound().type());
+        receiveTickAggregate(NebPaperConnection.AGGREGATE);
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+    }
+    @Test void compactModeRejectsLegacyEnvelopeAfterNegotiation() {
+        negotiateCompact(installCompact(), 2);
+        receiveTickAggregate(NebPaperConnection.AGGREGATE);
+        assertFalse(channel.isActive());
+    }
+    @Test void legacyModeRejectsUnnegotiatedCompactEnvelope() {
+        enable(); receiveTickAggregate(NebPaperConnection.COMPACT_AGGREGATE);
+        assertFalse(channel.isActive());
+    }
+    @Test void compactEnvelopeBeforeAckCannotDeliverPackets() {
+        installCompact(); readOutbound();
+        receiveTickAggregate(NebPaperConnection.COMPACT_AGGREGATE);
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    @Test void compactAndLegacyHaveIdenticalContentsWithTwentyFourFewerEnvelopeBytes() {
+        enable();
+        channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false));
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        ByteBuf legacy = channel.readOutbound(); assertNotNull(legacy);
+        negotiateCompact(installCompact(), 2);
+        channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false));
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        ByteBuf compact = channel.readOutbound(); assertNotNull(compact);
+        try {
+            assertEquals(24, legacy.readableBytes() - compact.readableBytes());
+            assertEquals(24, NebPaperConnection.IDENTIFIER_BYTES_SAVED);
+            var oldFrame = new FriendlyByteBuf(legacy); var newFrame = new FriendlyByteBuf(compact);
+            assertEquals(oldFrame.readVarInt(), newFrame.readVarInt());
+            assertEquals(NebPaperConnection.AGGREGATE, oldFrame.readIdentifier().toString());
+            assertEquals(NebPaperConnection.COMPACT_AGGREGATE, newFrame.readIdentifier().toString());
+            assertArrayEquals(ByteBufUtil.getBytes(oldFrame), ByteBufUtil.getBytes(newFrame));
+        } finally { legacy.release(); compact.release(); }
+    }
     @Test void aggregateFlushPreservesPacketBodiesAndBarriers() {
         enable(); channel.writeOutbound(new ClientboundSetTimePacket(123, 456, false));
         assertNull(channel.readOutbound());

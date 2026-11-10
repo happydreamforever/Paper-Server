@@ -65,7 +65,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             getLogger().info("ByteCounter is also installed; it supplies separate diagnostic measurements.");
         }
         if (transportEnabled) getServer().getOnlinePlayers().forEach(this::attach);
-        getLogger().info("NEB transport=" + transportEnabled + ", native=Zstd 1.5.7-6, protocol=1; vanilla clients use normal packets.");
+        getLogger().info("NEB transport=" + transportEnabled + ", native=Zstd 1.5.7-6, protocols=1/2; vanilla clients use normal packets.");
     }
 
     private void attach(Player player) {
@@ -79,7 +79,9 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         if (previous != null) previous.close();
         boolean earlyCapable = getConfig().getBoolean("transport.early-terrain-gate", true)
             && player.getListeningPluginChannels().contains(NebPaperConnection.EARLY_CAPABILITY);
-        NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable);
+        boolean compactCapable = getConfig().getBoolean("transport.compact-headers", true)
+            && player.getListeningPluginChannels().contains(NebPaperConnection.COMPACT_CAPABILITY);
+        NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable);
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 
