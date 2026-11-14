@@ -34,7 +34,7 @@ python3 tools/codec-benchmark/inspect_families.py \
 ```
 
 The family inspector derives the index from this fork's tracked `NebIndex.java`.
-It targets the current NEB protocol 1 and Minecraft 1.21.11; use `--index-source`
+It targets NEB protocols 1–3 and Minecraft 1.21.11; use `--index-source`
 if analyzing a recording made with a different matching source revision. Original
 packet sizes include vanilla IDs; aggregate sizes include NEB type/length framing.
 Do not combine those views. It deliberately skips ordinary frames, which can
@@ -97,3 +97,11 @@ model rather than inventing outer-zlib output. `--threshold -1` models disabled
 Minecraft compression. This is a counterfactual size calculation, not a measured
 new-build result. Phase rate projections additionally depend on action timing
 and capture/log clock alignment.
+
+Protocol 3 recordings use kind `neb:aggregate_fields_v1` for the actual
+`aggregate_raw` bytes fed to Zstd. The family inspector accepts namespace-3
+markers only for this kind and validates marker direction/length. Entity repeat
+bytes are labeled `neb:entity_sync_delta`, not expanded terrain/entity sizes.
+Codec replay compares those compressor inputs directly; it does not credit the
+larger reconstructed packets as wire savings. Legacy recordings retain their
+original interpretation.

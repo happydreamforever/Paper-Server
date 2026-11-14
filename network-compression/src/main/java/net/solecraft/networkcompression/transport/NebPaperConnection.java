@@ -35,6 +35,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String AGGREGATE = "neb:packet_aggregation_packet";
     public static final String COMPACT_AGGREGATE = "neb:a";
     public static final String COMPACT_CAPABILITY = "neb:compact_aggregate_v1";
+    public static final String FIELD_CAPABILITY = "neb:field_codec_v1";
     public static final int IDENTIFIER_BYTES_SAVED = AGGREGATE.length() - COMPACT_AGGREGATE.length();
     public static final String HELLO = "neb:paper_handshake";
     public static final String EARLY_CAPABILITY = "neb:early_transport_v1";
@@ -84,7 +85,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private io.netty.util.concurrent.ScheduledFuture<?> flushTask;
     private io.netty.util.concurrent.ScheduledFuture<?> logTask;
     private NebCompression compression;
-    private boolean compactOffered, compactSelected;
+    private boolean compactOffered, compactSelected, fieldsOffered, fieldsSelected;
+    private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
+    private long entityDeltaFrames, fieldInputBytesAvoided;
     private long inboundBatches;
     private BloomFilter<Long> bloom;
     private ServerLevel world;
@@ -122,10 +125,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         return install(listener, options, earlyCapable, false);
     }
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable, boolean compactCapable) {
+        return install(listener, options, earlyCapable, compactCapable, false);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable, boolean compactCapable, boolean fieldCapable) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
         handler.earlyCapable = earlyCapable;
         handler.compactOffered = compactCapable;
+        handler.fieldsOffered = compactCapable && fieldCapable;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -141,9 +148,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 if (compactCapable) channels += "\0" + COMPACT_AGGREGATE;
                 out.writeBytes(channels.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             });
-            handler.sendPayload(HELLO, out -> { out.writeVarInt(compactCapable ? 2 : 1); out.writeLong(handler.nonce); out.writeBoolean(false); out.writeUtf(handler.serverId, 128); });
+            handler.sendPayload(HELLO, out -> { out.writeVarInt(handler.fieldsOffered ? 3 : compactCapable ? 2 : 1); out.writeLong(handler.nonce); out.writeBoolean(false); out.writeUtf(handler.serverId, 128); });
             handler.networkLog("neb_offer", true, out -> {
-                out.addProperty("protocol", compactCapable ? 2 : 1); out.addProperty("cache_namespace", handler.serverId);
+                out.addProperty("protocol", handler.fieldsOffered ? 3 : compactCapable ? 2 : 1);
+                out.addProperty("field_codec_offered", handler.fieldsOffered); out.addProperty("cache_namespace", handler.serverId);
                 out.addProperty("compact_headers_offered", compactCapable);
                 out.addProperty("early_transport_capable", earlyCapable);
                 out.addProperty("initial_terrain_timeout_ms", options.initialTerrainWaitMillis());
@@ -386,9 +394,20 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         List<Outbound> batch = new ArrayList<>(pending); pending.clear(); pendingBytes = 0;
         FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.buffer());
         try {
-            for (Outbound frame : batch) { index.write(raw, frame.type()); raw.writeVarInt(frame.body().length); raw.writeBytes(frame.body()); }
+            for (Outbound frame : batch) {
+                byte[] delta = fieldsSelected && frame.type().equals("minecraft:entity_position_sync")
+                    ? entitySyncCodec.encodeRepeat(frame.body()) : null;
+                if (delta != null) {
+                    int before = raw.writerIndex();
+                    raw.writeVarInt(3); raw.writeVarInt(0); raw.writeVarInt(delta.length); raw.writeBytes(delta);
+                    entityDeltaFrames++;
+                    fieldInputBytesAvoided += indexedFrameSize(frame.type(), frame.body().length) - (raw.writerIndex() - before);
+                } else {
+                    index.write(raw, frame.type()); raw.writeVarInt(frame.body().length); raw.writeBytes(frame.body());
+                }
+            }
             byte[] bytes = new byte[raw.readableBytes()]; raw.readBytes(bytes);
-            recordPacket("aggregate_raw", "s2c", "neb:aggregate", Unpooled.wrappedBuffer(bytes));
+            recordPacket("aggregate_raw", "s2c", fieldsSelected ? "neb:aggregate_fields_v1" : "neb:aggregate", Unpooled.wrappedBuffer(bytes));
             byte[] encoded = bytes.length >= 32 ? compression.compress(bytes) : bytes;
             ChannelPromise combined = context.newPromise();
             combined.addListener(result -> {
@@ -428,17 +447,18 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             if (type.equals(HELLO)) {
                 if (negotiated) return;
                 int version = data.readVarInt();
-                if (version != 1 && !(version == 2 && compactOffered)) {
+                if (version != 1 && !(version == 2 && compactOffered) && !(version == 3 && fieldsOffered)) {
                     networkLog("neb_handshake_rejected", false, out -> { out.addProperty("reason", "incompatible_version"); out.addProperty("version", version); });
                     return;
                 }
                 if (data.readLong() != nonce || !data.readBoolean() || data.isReadable()) {
                     networkLog("neb_handshake_rejected", false, out -> out.addProperty("reason", "invalid_reply")); return;
                 }
-                compression = new NebCompression(); negotiated = true; compactSelected = version == 2;
+                compression = new NebCompression(); negotiated = true; compactSelected = version >= 2; fieldsSelected = version == 3;
                 networkLog("neb_handshake_accepted", true, out -> {
                     out.addProperty("awaiting", "manifest_and_ack"); out.addProperty("protocol", version);
                     out.addProperty("compact_headers", compactSelected); out.addProperty("aggregate_channel", aggregateChannel());
+                    out.addProperty("field_codec", fieldsSelected);
                 });
                 sendPayload("neb:dictionary_sync", out -> out.writeVarInt(0));
                 sendPayload("neb:index_sync", out -> {
@@ -452,7 +472,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     LOGGER.info("[neb-paper] {} enabled NEB 1.21.11 batching, Zstd and persistent chunk cache", listener.player.getScoreboardName());
                     networkLog("neb_enabled", true, out -> {
                         out.addProperty("cache_filter_present", bloom != null); out.addProperty("compression", "zstd"); out.addProperty("batch_wait_ms", options.batchWaitMillis());
-                        out.addProperty("protocol", compactSelected ? 2 : 1); out.addProperty("compact_headers", compactSelected);
+                        out.addProperty("protocol", selectedProtocol()); out.addProperty("compact_headers", compactSelected);
+                        out.addProperty("field_codec", fieldsSelected);
                         out.addProperty("aggregate_channel", aggregateChannel());
                         out.addProperty("early_transport_capable", earlyCapable);
                         out.addProperty("initial_terrain_queued_packets", initialTerrain.size());
@@ -497,6 +518,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         finally { data.release(); }
     }
     private String aggregateChannel() { return compactSelected ? COMPACT_AGGREGATE : AGGREGATE; }
+    private int selectedProtocol() { return fieldsSelected ? 3 : compactSelected ? 2 : 1; }
+    private int indexedFrameSize(String type, int bodyLength) {
+        FriendlyByteBuf header = new FriendlyByteBuf(Unpooled.buffer());
+        try { index.write(header, type); header.writeVarInt(bodyLength); return header.readableBytes() + bodyLength; }
+        finally { header.release(); }
+    }
     public static BloomFilter<Long> readBloom(byte[] bytes) throws IOException {
         if (bytes.length < 6 || bytes.length > 24576) throw new IOException("Invalid Bloom filter size");
         DataInputStream header = new DataInputStream(new ByteArrayInputStream(bytes));
@@ -512,7 +539,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (length < 1 || length > MAX_C2S_RAW) throw new DecoderException("NEB C2S raw frame exceeds 16 KiB");
         byte[] bytes = new byte[data.readableBytes()]; data.readBytes(bytes);
         byte[] body = compressed ? compression.decompress(bytes, length) : bytes;
-        recordPacket("aggregate_raw", "c2s", "neb:aggregate", Unpooled.wrappedBuffer(body));
+        recordPacket("aggregate_raw", "c2s", fieldsSelected ? "neb:aggregate_fields_v1" : "neb:aggregate", Unpooled.wrappedBuffer(body));
         inboundRaw += body.length; inboundBaked += baked;
         FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.wrappedBuffer(body));
         try {
@@ -520,8 +547,19 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             List<Packet<?>> packets = new ArrayList<>();
             while (raw.isReadable()) {
                 if (++count > 512) throw new DecoderException("Too many NEB sub-packets");
-                String type = index.read(raw); int size = raw.readVarInt();
+                String type;
+                int expectedSize = -1;
+                if (raw.getUnsignedByte(raw.readerIndex()) == 3) {
+                    if (!fieldsSelected) throw new DecoderException("Field frame without protocol 3 negotiation");
+                    if (raw.readVarInt() != 3) throw new DecoderException("Invalid field frame namespace");
+                    int kind = raw.readVarInt();
+                    if (kind == 1) { type = "minecraft:keep_alive"; expectedSize = Long.BYTES; }
+                    else if (kind == 2) { type = "minecraft:client_tick_end"; expectedSize = 0; }
+                    else throw new DecoderException("Unsupported C2S field frame");
+                } else type = index.read(raw);
+                int size = raw.readVarInt();
                 if (size < 0 || size > raw.readableBytes()) throw new DecoderException("Truncated NEB sub-packet");
+                if (expectedSize >= 0 && size != expectedSize) throw new DecoderException("Invalid C2S field frame size");
                 if (type.startsWith("neb:")) throw new DecoderException("Nested NEB control message");
                 FriendlyByteBuf framed = new FriendlyByteBuf(Unpooled.buffer(size + 512));
                 try {
@@ -653,6 +691,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (flushTask != null) flushTask.cancel(false);
         if (logTask != null) logTask.cancel(false);
         pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null;
+        entitySyncCodec.clear();
         if (compression != null) compression.close();
         LOGGER.info("[neb-paper] {} closed: refs={} full={} misses={} batches={} aggregate-body={} -> {} bytes",
             listener.player.getScoreboardName(), hits, full, misses, batches, aggregateRaw, aggregateBytes);
@@ -726,6 +765,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             out.addProperty("interval_refs", delta[0]); out.addProperty("interval_full", delta[1]); out.addProperty("interval_misses", delta[2]);
             out.addProperty("tx_aggregate_body_bytes", aggregateBytes); out.addProperty("rx_aggregate_body_bytes", inboundBaked);
             out.addProperty("aggregate_channel", aggregateChannel()); out.addProperty("compact_headers", compactSelected);
+            out.addProperty("protocol", selectedProtocol()); out.addProperty("field_codec", fieldsSelected);
+            out.addProperty("entity_delta_frames", entityDeltaFrames);
+            out.addProperty("field_codec_input_bytes_avoided", fieldInputBytesAvoided);
+            out.addProperty("tx_aggregate_input_bytes_before_fields", aggregateRaw + fieldInputBytesAvoided);
+            out.addProperty("tx_aggregate_input_bytes", aggregateRaw);
+            out.addProperty("field_codec_counter_scope", "raw aggregate input bytes, not saved wire bytes");
             out.addProperty("tx_aggregate_packets", batches); out.addProperty("rx_aggregate_packets", inboundBatches);
             out.addProperty("aggregate_identifier_bytes_avoided", compactSelected ? IDENTIFIER_BYTES_SAVED * (batches + inboundBatches) : 0);
             out.addProperty("tx_aggregate_body_Bps", delta[3] / seconds); out.addProperty("rx_aggregate_body_Bps", delta[4] / seconds);

@@ -37,7 +37,7 @@ def varint(data, offset):
     raise ValueError('invalid VarInt')
 
 
-def packets(body, index):
+def packets(body, index, *, fields=False, direction=None):
     paths, payloads = index
     offset = 0
     while offset < len(body):
@@ -49,6 +49,12 @@ def packets(body, index):
                 raise ValueError('truncated identifier')
             kind = body[offset:offset + size].decode('utf-8')
             offset += size
+        elif namespace == 3 and fields:
+            marker, offset = varint(body, offset)
+            allowed = {0: 'neb:entity_sync_delta', 1: 'minecraft:keep_alive', 2: 'minecraft:client_tick_end'}
+            if marker not in allowed or (direction == 'c2s' and marker == 0) or (direction == 's2c' and marker != 0):
+                raise ValueError('invalid field-codec marker/direction')
+            kind = allowed[marker]
         else:
             path, offset = varint(body, offset)
             if namespace not in (1, 2) or path >= len(index[namespace - 1]):
@@ -57,6 +63,8 @@ def packets(body, index):
         size, offset = varint(body, offset)
         if offset + size > len(body):
             raise ValueError('truncated packet body')
+        if namespace == 3 and ((marker == 0 and size < 2) or (marker == 1 and size != 8) or (marker == 2 and size != 0)):
+            raise ValueError('invalid field-codec frame size')
         offset += size
         yield kind, offset - start
 
@@ -80,7 +88,7 @@ def main():
             for row in rows:
                 if row[1:3] != (view, direction):
                     continue
-                entries = packets(row[4], index) if view == 'aggregate_raw' else [(row[3], len(row[4]))]
+                entries = packets(row[4], index, fields=row[3] == 'neb:aggregate_fields_v1', direction=direction) if view == 'aggregate_raw' else [(row[3], len(row[4]))]
                 for kind, size in entries:
                     counts[kind] += 1
                     sizes[kind] += size

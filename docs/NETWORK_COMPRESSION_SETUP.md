@@ -1,6 +1,6 @@
 # Consolidated network client and server
 
-Use `feature/network-compression` in both repositories. The client networking features live in one `amethyst-neb.jar` Fabric mod, automatically packaged into the APK. The server networking features live in one `SolecraftNetworkCompression` Paper plugin. Fabric Loader/API remain client framework dependencies; Zstd and LevelDB are implementation libraries. Head icons and unrelated gameplay plugins remain separate.
+Use `feature/network-bandwidth-optimization` in both repositories. The client networking features live in one `amethyst-neb.jar` Fabric mod, automatically packaged into the APK. The server networking features live in one `SolecraftNetworkCompression` Paper plugin. Fabric Loader/API remain client framework dependencies; Zstd and LevelDB are implementation libraries. Head icons and unrelated gameplay plugins remain separate.
 
 The network pair provides negotiated Zstd transport, packet aggregation, persistent terrain/light caching, cache recovery and diagnostics. Unmodified clients continue using ordinary Minecraft packets. Cache references replace only verified terrain snapshots; entities, inventory and live updates remain authoritative server traffic.
 
@@ -10,13 +10,13 @@ From the Paper-Server checkout, using Windows PowerShell and JDK 21:
 
 ```powershell
 git fetch origin
-git switch feature/network-compression
+git switch feature/network-bandwidth-optimization
 git pull --ff-only
 .\gradlew.bat applyPatches --no-daemon --no-configuration-cache
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Install `network-compression/build/libs/solecraft-network-compression-1.0.5.jar` in the actual server's `plugins` directory while the server is stopped, then restart your existing Paper 1.21.11 server. Follow the module README for version-specific build requirements. This plugin uses Minecraft internals and targets 1.21.11 specifically. Its build uses this checkout's mapped server classes, so regenerate the branch's applied sources first; patching and compilation are separate invocations. Only the plugin JAR needs installing on the running server.
+Install `network-compression/build/libs/solecraft-network-compression-1.0.6.jar` in the actual server's `plugins` directory while the server is stopped, then restart your existing Paper 1.21.11 server. Follow the module README for version-specific build requirements. This plugin uses Minecraft internals and targets 1.21.11 specifically. Its build uses this checkout's mapped server classes, so regenerate the branch's applied sources first; patching and compilation are separate invocations. Only the plugin JAR needs installing on the running server.
 
 Remove the separate `SolecraftNetworkLogging` JAR and ByteCounter from the test installation when using consolidated diagnostics; retain backup copies outside `plugins`. The combined plugin supplies its own traffic measurement. Do not install two versions of the combined plugin. Existing custom server builds that already own the `solecraft-neb` transport must not receive a second transport handler; check startup and connection logs for compatibility messages.
 
@@ -26,7 +26,7 @@ From Amethyst-Android, using PowerShell:
 
 ```powershell
 git fetch origin
-git switch feature/network-compression
+git switch feature/network-bandwidth-optimization
 git pull --ff-only
 git submodule update --init --recursive
 .\gradlew.bat :app_pojavlauncher:assembleRelease --no-daemon
@@ -88,3 +88,11 @@ Server plugin 1.0.4 and client mod solecraft.6 can wait for NEB readiness before
 ## Compact aggregate headers
 
 Server plugin 1.0.5 and client mod solecraft.7 negotiate a shorter aggregate envelope. See [COMPACT_NETWORK_HEADERS.md](COMPACT_NETWORK_HEADERS.md) for build/install commands, compatibility, logs and expected savings.
+
+## Protocol 3 field frames
+
+Server plugin 1.0.6 and client mod solecraft.8 add negotiated lossless entity-repeat,
+keepalive and tick frames. See the [module README](../network-compression/README.md#lossless-field-frames-106--protocol-3)
+for compatibility, configuration, counter scopes and the 11.14.01 sample experiment.
+The default `transport.field-codec: true` applies only to newly negotiated capable
+connections. Older peers retain protocol 1/2. No cache wipe is needed.

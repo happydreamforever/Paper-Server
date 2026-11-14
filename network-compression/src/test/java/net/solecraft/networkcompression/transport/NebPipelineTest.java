@@ -298,6 +298,157 @@ class NebPipelineTest {
             assertArrayEquals(ByteBufUtil.getBytes(oldFrame), ByteBufUtil.getBytes(newFrame));
         } finally { legacy.release(); compact.release(); }
     }
+    private Payload installFields() {
+        drainOutbound(); channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), true, true, true);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        return readOutbound();
+    }
+    private void negotiateFields(Payload hello, int replyVersion) {
+        var data = new FriendlyByteBuf(Unpooled.wrappedBuffer(hello.data()));
+        long nonce;
+        try { assertEquals(3, data.readVarInt()); nonce = data.readLong(); assertFalse(data.readBoolean()); }
+        finally { data.release(); }
+        receive(NebPaperConnection.HELLO, out -> { out.writeVarInt(replyVersion); out.writeLong(nonce); out.writeBoolean(true); });
+        assertEquals("neb:dictionary_sync", readOutbound().type());
+        assertEquals("neb:index_sync", readOutbound().type());
+        receive("neb:ack", out -> {}); assertTrue(handler.isEnabled());
+    }
+    private void receiveFieldFrames(java.util.function.Consumer<FriendlyByteBuf> writer) {
+        receive(NebPaperConnection.COMPACT_AGGREGATE, out -> { out.writeBoolean(false); writer.accept(out); });
+    }
+    @Test void protocolThreeRestoresCompactKeepAliveAndEveryTickInOrder() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> {
+            out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(0);
+            out.writeVarInt(3); out.writeVarInt(1); out.writeVarInt(8); out.writeLong(0xfefdfcfbfaf9f8f7L);
+            out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(0);
+        });
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+        assertEquals(0xfefdfcfbfaf9f8f7L, ((ServerboundKeepAlivePacket) channel.readInbound()).getId());
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+        assertNull(channel.readInbound()); assertTrue(channel.isActive());
+    }
+    @Test void protocolThreeAlsoAcceptsOrdinaryIndexedPackets() {
+        negotiateFields(installFields(), 3);
+        receiveTickAggregate(NebPaperConnection.COMPACT_AGGREGATE);
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+    }
+    @Test void fieldOfferCanDowngradeToProtocolTwoWithoutChangingFrames() {
+        negotiateFields(installFields(), 2);
+        receiveTickAggregate(NebPaperConnection.COMPACT_AGGREGATE);
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+        channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false));
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        assertEquals(NebPaperConnection.COMPACT_AGGREGATE, readOutbound().type());
+    }
+    @Test void fieldOfferCanDowngradeToProtocolOne() {
+        negotiateFields(installFields(), 1);
+        receiveTickAggregate(NebPaperConnection.AGGREGATE);
+        assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+    }
+    @Test void protocolThreeCannotBeSelectedWithoutCapability() {
+        Payload hello = installCompact();
+        var data = new FriendlyByteBuf(Unpooled.wrappedBuffer(hello.data()));
+        long nonce;
+        try { data.readVarInt(); nonce = data.readLong(); } finally { data.release(); }
+        receive(NebPaperConnection.HELLO, out -> { out.writeVarInt(3); out.writeLong(nonce); out.writeBoolean(true); });
+        receive("neb:ack", out -> {});
+        assertFalse(handler.isEnabled()); assertNull(channel.readOutbound());
+    }
+    @Test void fieldFramesAreRejectedInProtocolTwo() {
+        negotiateCompact(installCompact(), 2);
+        receiveFieldFrames(out -> { out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(0); });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    @Test void wrongSizedFieldFrameClosesWithoutDeliveringEarlierTicks() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> {
+            out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(0);
+            out.writeVarInt(3); out.writeVarInt(1); out.writeVarInt(7); out.writeZero(7);
+        });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    @Test void entityDeltaUploadIsRejected() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> { out.writeVarInt(3); out.writeVarInt(0); out.writeVarInt(0); });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    @Test void unknownFieldKindsAreRejected() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> { out.writeVarInt(3); out.writeVarInt(99); out.writeVarInt(0); });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    @Test void tickFieldCannotCarryAnExtraByte() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> { out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(1); out.writeByte(0); });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    @Test void fieldFramesStillHonorPacketCountLimit() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> { for (int i = 0; i < 513; i++) { out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(0); } });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
+    }
+    private FriendlyByteBuf encodedEntitySync(byte[] body) {
+        var packet = new FriendlyByteBuf(Unpooled.buffer());
+        GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> {
+            if (type.id().toString().equals("minecraft:entity_position_sync")) packet.writeVarInt(id);
+        });
+        packet.writeBytes(body); return packet;
+    }
+    @Test void fieldModeEmitsLosslessEntityDeltasAcrossAggregatesAndWorldChanges() throws Exception {
+        negotiateFields(installFields(), 3);
+        var body = new FriendlyByteBuf(Unpooled.buffer());
+        byte[] original;
+        try {
+            body.writeVarInt(9315);
+            body.writeDouble(73.5); body.writeDouble(9.0625); body.writeDouble(-158.5);
+            body.writeDouble(0); body.writeDouble(0); body.writeDouble(0);
+            body.writeFloat(19); body.writeFloat(23); body.writeBoolean(true);
+            original = ByteBufUtil.getBytes(body);
+        } finally { body.release(); }
+        var receiver = new EntitySyncDeltaCodec();
+        try (var decompressor = new NebCompression()) {
+            for (int i = 0; i < 4; i++) {
+                if (i == 2) original[9] ^= 1;
+                if (i == 2) { handler.beginWorldChange(); handler.changeWorld(world); channel.runPendingTasks(); }
+                channel.writeOutbound(encodedEntitySync(original));
+                channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+                Payload aggregate = readOutbound(); assertEquals(NebPaperConnection.COMPACT_AGGREGATE, aggregate.type());
+                var encoded = new FriendlyByteBuf(Unpooled.wrappedBuffer(aggregate.data()));
+                FriendlyByteBuf raw;
+                try {
+                    boolean compressed = encoded.readBoolean();
+                    int size = compressed ? encoded.readVarInt() : encoded.readableBytes();
+                    byte[] content = ByteBufUtil.getBytes(encoded);
+                    raw = new FriendlyByteBuf(Unpooled.wrappedBuffer(compressed ? decompressor.decompress(content, size) : content));
+                } finally { encoded.release(); }
+                try {
+                    byte[] reconstructed;
+                    if (i == 0 || i == 2) {
+                        assertEquals("minecraft:entity_position_sync", new NebIndex().read(raw));
+                        int size = raw.readVarInt(); assertEquals(original.length, size);
+                        reconstructed = new byte[size]; raw.readBytes(reconstructed); receiver.remember(reconstructed);
+                    } else {
+                        assertEquals(3, raw.readVarInt()); assertEquals(0, raw.readVarInt());
+                        int size = raw.readVarInt(); assertTrue(size < original.length);
+                        byte[] delta = new byte[size]; raw.readBytes(delta); reconstructed = receiver.decode(delta);
+                    }
+                    assertArrayEquals(original, reconstructed); assertFalse(raw.isReadable());
+                    FriendlyByteBuf vanilla = encodedEntitySync(reconstructed);
+                    try {
+                        assertInstanceOf(ClientboundEntityPositionSyncPacket.class,
+                            GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY)).codec()
+                                .decode(new RegistryFriendlyByteBuf(vanilla, RegistryAccess.EMPTY)));
+                        assertFalse(vanilla.isReadable());
+                    } finally { vanilla.release(); }
+                } finally { raw.release(); }
+            }
+        }
+        assertEquals(2, metric("entityDeltaFrames"));
+        assertTrue(metric("fieldInputBytesAvoided") > 0);
+    }
     @Test void aggregateFlushPreservesPacketBodiesAndBarriers() {
         enable(); channel.writeOutbound(new ClientboundSetTimePacket(123, 456, false));
         assertNull(channel.readOutbound());

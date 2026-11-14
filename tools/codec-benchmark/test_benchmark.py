@@ -102,6 +102,21 @@ class FamilyTest(unittest.TestCase):
             with self.subTest(body=body), self.assertRaises(ValueError):
                 list(families.packets(body, (['move_player_pos'], [])))
 
+    def test_field_markers_require_explicit_recording_kind_and_direction(self):
+        index = (['entity_position_sync'], [])
+        entity = bytes([3, 0, 2, 1, 0])
+        keepalive = bytes([3, 1, 8]) + bytes(8)
+        tick = bytes([3, 2, 0])
+        self.assertEqual(list(families.packets(entity, index, fields=True, direction='s2c')),
+                         [('neb:entity_sync_delta', 5)])
+        self.assertEqual(list(families.packets(keepalive + tick, index, fields=True, direction='c2s')),
+                         [('minecraft:keep_alive', 11), ('minecraft:client_tick_end', 3)])
+        for body, fields, direction in ((entity, False, 's2c'), (entity, True, 'c2s'),
+                                        (keepalive, True, 's2c'), (b'\x03\x03\x00', True, 'c2s'),
+                                        (b'\x03\x01\x00', True, 'c2s'), (b'\x03\x02\x01x', True, 'c2s')):
+            with self.subTest(body=body, fields=fields, direction=direction), self.assertRaises(ValueError):
+                list(families.packets(body, index, fields=fields, direction=direction))
+
     def test_fork_index_contains_expected_packet_families(self):
         paths, payloads = families.read_index(families.DEFAULT_INDEX)
         self.assertIn('move_player_pos', paths)

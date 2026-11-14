@@ -3,6 +3,7 @@ transport:
   batch-wait-ms: 20
   early-terrain-gate: true
   compact-headers: true
+  field-codec: true
   initial-terrain-wait-ms: 15000
 diagnostics:
   enabled: true
