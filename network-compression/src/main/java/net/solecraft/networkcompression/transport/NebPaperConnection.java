@@ -24,7 +24,11 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.solecraft.networkcompression.transport.wire.*;
+import net.solecraft.networkcompression.logging.DebugLog;
 import net.solecraft.networkcompression.logging.NetworkLoggingService;
+import net.solecraft.networkcompression.metrics.ConnectionMetrics;
+import net.solecraft.networkcompression.metrics.ConnectionMetrics.TransportView;
+import net.solecraft.networkcompression.recording.PacketRecording;
 
 import org.slf4j.Logger;
 
@@ -56,15 +60,30 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
 
         String key() { return name().toLowerCase(Locale.ROOT); }
     }
+    /**
+     * Per-connection settings. {@code diagnostics} enables JSON events in {@code debugLog};
+     * {@code console} receives short human-readable state lines (activation, uncompressed clients).
+     */
     public record Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis,
-                          int initialTerrainWaitMillis) {
+                          int initialTerrainWaitMillis, DebugLog debugLog, Consumer<String> console,
+                          PacketRecording.Settings recording) {
         public Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis) {
             this(diagnostics, chunkDetails, summarySeconds, batchWaitMillis, 15000);
+        }
+        /** Embedded/test form: JSON events and state lines go to this class's SLF4J logger. */
+        public Options(boolean diagnostics, boolean chunkDetails, int summarySeconds, int batchWaitMillis,
+                       int initialTerrainWaitMillis) {
+            this(diagnostics, chunkDetails, summarySeconds, batchWaitMillis, initialTerrainWaitMillis,
+                DebugLog.to(line -> LOGGER.info("[player-network] {}", line)), line -> LOGGER.info("[neb-paper] {}", line),
+                PacketRecording.Settings.DISABLED);
         }
         public Options {
             summarySeconds = Math.max(1, Math.min(60, summarySeconds));
             batchWaitMillis = Math.max(1, Math.min(50, batchWaitMillis));
             initialTerrainWaitMillis = Math.max(1000, Math.min(60000, initialTerrainWaitMillis));
+            Objects.requireNonNull(debugLog, "debugLog"); Objects.requireNonNull(console, "console");
+            Objects.requireNonNull(recording, "recording");
+            diagnostics = diagnostics && debugLog.enabled();
         }
     }
     private final Options options;
@@ -82,6 +101,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private volatile boolean closed;
     private int pendingBytes;
     private ChannelHandlerContext context;
+    private ConnectionMetrics metrics;
+    private boolean everEnabled;
     private io.netty.util.concurrent.ScheduledFuture<?> flushTask;
     private io.netty.util.concurrent.ScheduledFuture<?> logTask;
     private NebCompression compression;
@@ -191,7 +212,20 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
     @Override public void handlerAdded(ChannelHandlerContext ctx) {
         context = ctx;
+        metrics = ConnectionMetrics.attach(ctx.channel(), listener.player.getUUID(), listener.player.getScoreboardName());
+        publishTransport();
         logTask = ctx.executor().scheduleAtFixedRate(this::logTick, 1, 1, TimeUnit.SECONDS);
+    }
+    /** Mirrors transport state into the shared metrics read by console reports and commands. */
+    private void publishTransport() {
+        if (metrics == null) return;
+        // A connection that never activated stays "uncompressed" after close, not "closed NEB".
+        TransportView.State state = closed ? (everEnabled ? TransportView.State.CLOSED : TransportView.State.UNCOMPRESSED)
+            : enabled ? TransportView.State.ACTIVE : waitingNotice ? TransportView.State.UNCOMPRESSED : TransportView.State.NEGOTIATING;
+        metrics.transport(new TransportView(state, selectedProtocol(), compactSelected, fieldsSelected, hits, full, misses, avoidedBytes));
+    }
+    private void console(String message) {
+        options.console().accept(listener.player.getScoreboardName() + ": " + message);
     }
 
     @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) throws Exception {
@@ -219,7 +253,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 }
             } catch (RuntimeException invalid) {
                 if (normalized != null && normalized != source && normalized.refCnt() > 0) normalized.release();
-                if (enabled && !passingBundle) full++;
+                if (enabled && !passingBundle) { full++; publishTransport(); }
                 recordFullChunk(FullChunkReason.INVALID_SNAPSHOT, copy);
                 int packetBytes = source.readableBytes();
                 networkLog("chunk_normalization_failed", false, out -> {
@@ -267,6 +301,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             FullChunkReason reason = tryReference(copy, promise);
             if (reason == null) { source.release(); return; }
             full++;
+            publishTransport();
             recordFullChunk(reason, copy);
         }
         int length = copy.readableBytes();
@@ -376,12 +411,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         flushPending();
         writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
         hits++; avoidedBytes += snapshot.length;
+        publishTransport();
         if (options.chunkDetails()) networkLog("chunk_reference", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
             out.addProperty("avoided_body_bytes", snapshot.length);
         });
-        if (hits == 1 || hits % 100 == 0) LOGGER.info("[neb-paper] {} refs={} full={} misses={} avoided-body-bytes={}",
-            listener.player.getScoreboardName(), hits, full, misses, avoidedBytes);
         return null;
     }
     public static long snapshotHash(byte[] bytes) {
@@ -469,7 +503,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             } else if (negotiated && type.equals("neb:ack")) {
                 requireEnd(data); boolean wasEnabled = enabled; enabled = true;
                 if (!wasEnabled) {
-                    LOGGER.info("[neb-paper] {} enabled NEB 1.21.11 batching, Zstd and persistent chunk cache", listener.player.getScoreboardName());
+                    everEnabled = true;
+                    publishTransport();
+                    console("compression active (protocol " + selectedProtocol()
+                        + (compactSelected ? ", compact headers" : "") + (fieldsSelected ? ", field codec" : "")
+                        + (bloom != null ? ", terrain cache manifest received" : ", no terrain cache manifest yet")
+                        + (earlyCapable && initialWaitStarted != 0
+                            ? String.format(Locale.ROOT, ", terrain held %.1f s", (System.nanoTime() - initialWaitStarted) / 1e9) : "")
+                        + ")");
                     networkLog("neb_enabled", true, out -> {
                         out.addProperty("cache_filter_present", bloom != null); out.addProperty("compression", "zstd"); out.addProperty("batch_wait_ms", options.batchWaitMillis());
                         out.addProperty("protocol", selectedProtocol()); out.addProperty("compact_headers", compactSelected);
@@ -589,6 +630,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         suppressed.add(reference.hash());
         while (suppressed.size() > 4096) suppressed.remove(suppressed.iterator().next());
         misses++;
+        publishTransport();
         networkLog("cache_recovery_scheduled", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(reference.hash(), 16));
         });
@@ -671,9 +713,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
     private void recordPacket(String view, String direction, String type, ByteBuf bytes) {
         try {
-            net.solecraft.networkcompression.recording.PacketRecording.capture(context.channel(),
-                Boolean.getBoolean("solecraft.recordPackets"), java.nio.file.Path.of("packet-recordings"),
-                view, direction, type, bytes);
+            PacketRecording.capture(context.channel(), options.recording(), view, direction, type, bytes);
         } finally {
             if (view.equals("aggregate_raw")) bytes.release();
         }
@@ -693,21 +733,23 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null;
         entitySyncCodec.clear();
         if (compression != null) compression.close();
-        LOGGER.info("[neb-paper] {} closed: refs={} full={} misses={} batches={} aggregate-body={} -> {} bytes",
-            listener.player.getScoreboardName(), hits, full, misses, batches, aggregateRaw, aggregateBytes);
+        publishTransport();
     }
     @Override public void channelInactive(ChannelHandlerContext ctx) throws Exception { cleanup(); super.channelInactive(ctx); }
     @Override public void handlerRemoved(ChannelHandlerContext ctx) { cleanup(); }
 
     private void logTick() {
-        if (closed || !options.diagnostics()) return;
+        if (closed) return;
         long now = System.nanoTime();
         if (!enabled && !waitingNotice && now - createdAt >= 10_000_000_000L) {
             waitingNotice = true;
+            console(negotiated ? "no compressed transport after 10 s: handshake done but the client never confirmed (ACK)"
+                : "no compressed transport after 10 s (vanilla client or an old mod); this player's traffic stays uncompressed");
             networkLog("neb_waiting_for_client", true, out -> out.addProperty("awaiting", negotiated ? "ack" : "compatible_handshake"));
         }
-        if (enabled && now - lastNetworkSummary >= options.summarySeconds() * 1_000_000_000L)
+        if (options.diagnostics() && enabled && now - lastNetworkSummary >= options.summarySeconds() * 1_000_000_000L)
             logSummary("neb_summary");
+        publishTransport();
     }
     private static String dimension(ServerLevel level) {
         return level.dimension() == null ? "unknown" : level.dimension().identifier().toString();
@@ -726,7 +768,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         out.addProperty("dimension", dimension(world)); out.addProperty("enabled", enabled);
         if (omittedDetails > 0) out.addProperty("rate_limited_network_details", omittedDetails);
         details.accept(out);
-        LOGGER.info("[player-network] {}", out);
+        options.debugLog().write("player-network", out);
         omittedDetails = 0;
     }
     /** Fresh event-loop-owned snapshot; counts include ordinary and bundled chunk packets. */

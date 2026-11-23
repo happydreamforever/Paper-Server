@@ -1,13 +1,43 @@
+# SolecraftNetworkCompression - the only configuration file for this plugin.
+# Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
+# Sizes use decimal units: 1 KB = 1,000 bytes.
+config-version: 2
+
+# Compressed transport for Amethyst clients that carry the bundled NEB mod.
+# Vanilla clients are never affected and keep ordinary Minecraft traffic.
 transport:
   enabled: true
+  # Longest time (ms) server->client packets wait to be batched together. 1-50.
   batch-wait-ms: 20
+  # Hold the first terrain until the client's compressed transport is ready.
   early-terrain-gate: true
-  compact-headers: true
-  field-codec: true
+  # Stop waiting and send held terrain after this many ms. 1000-60000.
   initial-terrain-wait-ms: 15000
-diagnostics:
+  # Protocol 2: 5-byte aggregate channel name ("neb:a") instead of 29 bytes.
+  compact-headers: true
+  # Protocol 3: compact keep-alive/tick frames and lossless entity repeats. Needs compact-headers.
+  field-codec: true
+
+# Live traffic on the server console (meant for production).
+console:
   enabled: true
+  # Print one line per player every N seconds. 0 = only connect/disconnect lines.
+  interval-seconds: 10
+  # Skip a player's periodic line while their traffic is below this many bytes/s. 0 = always print.
+  quiet-below-bytes-per-second: 0
+
+# Development tools. Keep these off in production.
+debug:
+  # Write detailed JSON events and traffic intervals to plugins/SolecraftNetworkCompression/debug/.
+  file-logging: false
+  # Seconds between JSON traffic/cache summaries in the debug log. 1-60.
   summary-interval-seconds: 10
+  # Also log individual full chunks and cache references (rate limited). Needs file-logging.
   chunk-details: false
-logging:
-  enabled: true
+  # Capture raw packets for offline codec benchmarks in debug/packet-recordings/.
+  # Recordings contain unredacted game data (chat, coordinates, inventories): test accounts only.
+  packet-recording: false
+  # Stop recording a connection after this many MB. 1-4096.
+  packet-recording-limit-mb: 64
+  # Start a new debug log file when the current one reaches this many MB. 1-1024.
+  max-file-size-mb: 64

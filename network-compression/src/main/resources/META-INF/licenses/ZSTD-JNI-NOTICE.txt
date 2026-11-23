@@ -1,0 +1,5 @@
+zstd-jni 1.5.7-6 (com.github.luben:zstd-jni) is bundled unmodified in this plugin JAR,
+including its native libraries.
+License: BSD 2-Clause License - https://opensource.org/licenses/BSD-2-Clause
+Full text: https://github.com/luben/zstd-jni/blob/master/LICENSE
+Zstandard itself: https://github.com/facebook/zstd (BSD-3-Clause or GPL-2.0).

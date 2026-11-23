@@ -1,15 +1,30 @@
 package net.solecraft.networkcompression;
 
 import com.destroystokyo.paper.event.player.PlayerPostRespawnEvent;
+import java.io.File;
+import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.StandardCopyOption;
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collection;
+import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.function.Consumer;
+import net.solecraft.networkcompression.logging.ConsoleReporter;
+import net.solecraft.networkcompression.logging.DebugLog;
+import net.solecraft.networkcompression.logging.NetworkLoggingService;
+import net.solecraft.networkcompression.logging.TrafficFormat;
+import net.solecraft.networkcompression.metrics.ConnectionMetrics;
+import net.solecraft.networkcompression.recording.PacketRecording;
 import net.solecraft.networkcompression.transport.NebPaperConnection;
 import net.solecraft.networkcompression.transport.wire.NebCompression;
-import net.solecraft.networkcompression.logging.NetworkLoggingService;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
+import org.bukkit.configuration.file.YamlConfiguration;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -21,22 +36,30 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
-/** One deployable plugin owns both the optional transport and traffic diagnostics. */
+/** One deployable plugin owns the optional transport, traffic metering and its reports. */
 public final class NetworkCompressionPlugin extends JavaPlugin implements Listener {
     private final Map<UUID, NebPaperConnection> connections = new ConcurrentHashMap<>();
-    private NetworkLoggingService logging;
+    private PluginSettings settings;
+    private DebugLog debugLog = DebugLog.DISABLED;
+    private NetworkLoggingService traffic;
+    private ConsoleReporter reporter;
     private NebPaperConnection.Options options;
     private boolean transportEnabled;
 
     @Override public void onEnable() {
+        migrateLegacyConfig();
         saveDefaultConfig();
-        options = new NebPaperConnection.Options(getConfig().getBoolean("diagnostics.enabled", true),
-            getConfig().getBoolean("diagnostics.chunk-details", false),
-            getConfig().getInt("diagnostics.summary-interval-seconds", 10),
-            getConfig().getInt("transport.batch-wait-ms", 20),
-            getConfig().getInt("transport.initial-terrain-wait-ms", 15000));
-        transportEnabled = getConfig().getBoolean("transport.enabled", true)
-            && !Boolean.getBoolean("solecraft.neb.disabled");
+        reloadConfig();
+        settings = PluginSettings.read(getConfig());
+        if (settings.debugFileLogging()) {
+            debugLog = DebugLog.files(getDataFolder().toPath().resolve("debug"), settings.debugMaxFileBytes());
+        }
+        Consumer<String> console = settings.consoleEnabled() ? getLogger()::info : line -> { };
+        options = new NebPaperConnection.Options(settings.debugFileLogging(), settings.debugChunkDetails(),
+            settings.debugSummarySeconds(), settings.batchWaitMillis(), settings.initialTerrainWaitMillis(),
+            debugLog, console, new PacketRecording.Settings(settings.packetRecording(),
+                getDataFolder().toPath().resolve("debug").resolve("packet-recordings"), settings.packetRecordingLimitBytes()));
+        transportEnabled = settings.transportEnabled() && !Boolean.getBoolean("solecraft.neb.disabled");
         if (!getServer().getMinecraftVersion().equals("1.21.11")) {
             getLogger().severe("NEB transport requires Paper 1.21.11; transport is disabled.");
             transportEnabled = false;
@@ -53,19 +76,46 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                 getLogger().severe("NEB transport disabled: " + failure + "; ordinary Minecraft traffic remains available.");
             }
         }
-        if (getConfig().getBoolean("logging.enabled", true)) {
-            if (NetworkLoggingService.retireLegacyLogger(getServer().getPluginManager())) {
-                getLogger().warning("Disabled the superseded SolecraftNetworkLogging plugin; consolidated logging now owns traffic measurement. Remove its redundant JAR before the next restart.");
-            }
-            logging = new NetworkLoggingService(this);
-            logging.start();
+        if (NetworkLoggingService.retireLegacyLogger(getServer().getPluginManager())) {
+            getLogger().warning("Disabled the superseded SolecraftNetworkLogging plugin; this plugin meters traffic itself. Remove its JAR before the next restart.");
         }
+        traffic = new NetworkLoggingService(this, debugLog, settings.debugSummarySeconds(), console);
+        traffic.start();
+        reporter = new ConsoleReporter(this, traffic, settings.consoleIntervalSeconds(), settings.consoleQuietBelowBytesPerSecond());
+        reporter.start(settings.consoleEnabled());
         getServer().getPluginManager().registerEvents(this, this);
         if (getServer().getPluginManager().isPluginEnabled("ByteCounter")) {
             getLogger().info("ByteCounter is also installed; it supplies separate diagnostic measurements.");
         }
         if (transportEnabled) getServer().getOnlinePlayers().forEach(this::attach);
-        getLogger().info("NEB transport=" + transportEnabled + ", native=Zstd 1.5.7-6, protocols=1/2/3; vanilla clients use normal packets.");
+        getLogger().info("NEB transport=" + transportEnabled + " (Zstd 1.5.7-6 bundled, protocols 1/2/3; vanilla clients use normal packets)"
+            + "; console=" + (settings.consoleEnabled() ? "every " + settings.consoleIntervalSeconds() + "s" : "off")
+            + "; debug-log=" + (settings.debugFileLogging() ? "plugins/" + getName() + "/debug" : "off")
+            + "; packet-recording=" + (settings.packetRecording() ? "ON" : "off"));
+        if (Boolean.getBoolean(PluginSettings.LEGACY_RECORDING_PROPERTY)) {
+            getLogger().warning("-D" + PluginSettings.LEGACY_RECORDING_PROPERTY + " is deprecated; use debug.packet-recording in config.yml.");
+        }
+    }
+
+    /** Rewrites a 1.0.x config.yml in the version-2 layout, keeping the old file as a backup. */
+    private void migrateLegacyConfig() {
+        File file = new File(getDataFolder(), "config.yml");
+        if (!file.isFile()) return;
+        YamlConfiguration stored = YamlConfiguration.loadConfiguration(file);
+        if (!PluginSettings.isLegacy(stored)) return;
+        File backup = new File(getDataFolder(), "config.v1.yml.bak");
+        try {
+            Files.copy(file.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException failure) {
+            getLogger().severe("Could not back up config.yml for migration; keeping it unchanged: " + failure);
+            return;
+        }
+        saveResource("config.yml", true);
+        reloadConfig();
+        List<String> notes = PluginSettings.migrateLegacy(stored, getConfig());
+        saveConfig();
+        getLogger().warning("Migrated config.yml to version " + PluginSettings.CONFIG_VERSION + " (old file: " + backup.getName() + ").");
+        notes.forEach(note -> getLogger().warning("  " + note));
     }
 
     private void attach(Player player) {
@@ -77,11 +127,11 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
         NebPaperConnection previous = connections.remove(player.getUniqueId());
         if (previous != null) previous.close();
-        boolean earlyCapable = getConfig().getBoolean("transport.early-terrain-gate", true)
+        boolean earlyCapable = settings.earlyTerrainGate()
             && player.getListeningPluginChannels().contains(NebPaperConnection.EARLY_CAPABILITY);
-        boolean compactCapable = getConfig().getBoolean("transport.compact-headers", true)
+        boolean compactCapable = settings.compactHeaders()
             && player.getListeningPluginChannels().contains(NebPaperConnection.COMPACT_CAPABILITY);
-        boolean fieldCapable = compactCapable && getConfig().getBoolean("transport.field-codec", true)
+        boolean fieldCapable = compactCapable && settings.fieldCodec()
             && player.getListeningPluginChannels().contains(NebPaperConnection.FIELD_CAPABILITY);
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable, fieldCapable);
         if (installed != null) connections.put(player.getUniqueId(), installed);
@@ -115,17 +165,56 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
 
     @Override public boolean onCommand(CommandSender sender, Command command, String label, String[] args) {
         if (!sender.hasPermission("solecraft.networkcompression.admin")) return true;
-        if (args.length > 1 || args.length == 1 && !args[0].equalsIgnoreCase("status")) return false;
-        long active = connections.values().stream().filter(NebPaperConnection::isEnabled).count();
-        sender.sendMessage("NEB transport available=" + transportEnabled + "; active=" + active
-            + "; ordinary/pending=" + connections.values().stream().filter(c -> !c.isClosed() && !c.isEnabled()).count()
-            + "; bundled wire logging=" + (logging != null));
+        String action = args.length == 0 ? "status" : args[0].toLowerCase(Locale.ROOT);
+        switch (action) {
+            case "status" -> {
+                if (args.length > 1) return false;
+                long active = connections.values().stream().filter(NebPaperConnection::isEnabled).count();
+                sender.sendMessage("NEB transport available=" + transportEnabled + "; active=" + active
+                    + "; ordinary/pending=" + connections.values().stream().filter(c -> !c.isClosed() && !c.isEnabled()).count()
+                    + "; metered players=" + traffic.activeMetrics().size());
+                sender.sendMessage("console=" + (settings.consoleEnabled() ? "every " + settings.consoleIntervalSeconds() + "s" : "off")
+                    + "; debug-log=" + (settings.debugFileLogging() ? "on" : "off")
+                    + "; packet-recording=" + (settings.packetRecording() ? "on" : "off")
+                    + "; plugin " + getPluginMeta().getVersion());
+            }
+            case "stats" -> {
+                if (args.length > 2) return false;
+                Collection<ConnectionMetrics> selected = new ArrayList<>();
+                if (args.length == 2) {
+                    Player player = getServer().getPlayerExact(args[1]);
+                    ConnectionMetrics metrics = player == null ? null : traffic.metrics(player.getUniqueId());
+                    if (metrics == null) { sender.sendMessage("No metered connection for " + args[1]); return true; }
+                    selected.add(metrics);
+                } else selected.addAll(traffic.activeMetrics());
+                if (selected.isEmpty()) sender.sendMessage("No metered players online.");
+                for (ConnectionMetrics metrics : selected) TrafficFormat.statsLines(metrics, metrics.snapshot()).forEach(sender::sendMessage);
+            }
+            case "watch" -> {
+                if (args.length > 1) return false;
+                sender.sendMessage(reporter.toggleWatch(sender)
+                    ? "Live traffic every second: on (run again to stop)." : "Live traffic every second: off.");
+            }
+            default -> { return false; }
+        }
         return true;
+    }
+
+    @Override public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
+        if (!sender.hasPermission("solecraft.networkcompression.admin")) return List.of();
+        if (args.length == 1) return List.of("status", "stats", "watch").stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
+        if (args.length == 2 && args[0].equalsIgnoreCase("stats")) {
+            return getServer().getOnlinePlayers().stream().map(Player::getName)
+                .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))).toList();
+        }
+        return List.of();
     }
 
     @Override public void onDisable() {
         connections.values().forEach(NebPaperConnection::close);
         connections.clear();
-        if (logging != null) logging.close();
+        if (reporter != null) reporter.close();
+        if (traffic != null) traffic.close();
+        debugLog.close();
     }
 }

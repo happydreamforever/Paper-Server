@@ -1,9 +1,13 @@
 # SolecraftNetworkCompression
 
 One Paper 1.21.11 plugin owns NEB negotiation, Zstd transport, packet batching,
-persistent terrain-cache references/recovery, and game-traffic diagnostics. It pairs
+persistent terrain-cache references/recovery, and live traffic reporting. It pairs
 with the Amethyst `amethyst-neb.jar` client on `feature/network-bandwidth-optimization`.
-See [the full setup guide](../docs/NETWORK_COMPRESSION_SETUP.md).
+
+- Usage (install, configuration reference, console output, metric definitions):
+  [docs/NETWORK_COMPRESSION_GUIDE.md](../docs/NETWORK_COMPRESSION_GUIDE.md)
+- Debugging (debug files, event reference, troubleshooting, test bundles):
+  [docs/NETWORK_COMPRESSION_DEBUG.md](../docs/NETWORK_COMPRESSION_DEBUG.md)
 
 ## Build and install
 
@@ -18,73 +22,50 @@ On Linux replace `.\gradlew.bat` with `bash gradlew`. Patching and compilation m
 be separate invocations. This module compiles against the checkout's mapped server
 classes, so its build also compiles Paper. It does not require the old NEB core patches.
 
-Install `build/libs/solecraft-network-compression-1.0.6.jar` from this module into
-your stopped server's `plugins` folder, then restart. Paper resolves Zstd JNI 1.5.7-6
-through the plugin descriptor's library dependency on first start. No Paper/API classes
-are bundled in the plugin. Keep only one installed copy. The matching client mod,
-Fabric API and Android natives are automatically bundled by the Amethyst APK build.
+Install `build/libs/solecraft-network-compression-1.1.0.jar` into your stopped server's
+`plugins` folder, then restart. It is the only file needed: zstd-jni 1.5.7-6 and its
+natives are bundled in the JAR (unrelocated, because its JNI symbols are bound to
+`com.github.luben.zstd`), so nothing is downloaded at startup. No Paper/API classes are
+bundled. Keep only one installed copy.
 
 This is version-specific internal integration, not an API-only plugin. A failed native
 probe or incompatible Minecraft version disables custom transport and logs the reason.
 An already-installed core `solecraft-neb` handler is left in control; a second handler
-is not installed. Adapter classes use the plugin's own package to avoid core class collisions.
-Remove the old standalone wire logger and ByteCounter for a single diagnostic owner.
-With consolidated logging enabled, version 1.0.2 disables a still-active standalone
-SolecraftNetworkLogging plugin and starts its own counter. It logs that handover;
-remove the redundant standalone JAR before your next restart. With consolidated
-logging disabled, the standalone logger is left alone. Head icons and unrelated
-gameplay plugins remain separate.
+is not installed. The superseded standalone `SolecraftNetworkLogging` plugin is disabled
+at startup if present (this plugin installs its own traffic counter); remove its JAR.
 
-## Options and command
+## Configuration and commands
 
-Generated configuration: `plugins/SolecraftNetworkCompression/config.yml`.
+The only settings file is `plugins/SolecraftNetworkCompression/config.yml`
+(`config-version: 2`, sections `transport`, `console`, `debug`). A 1.0.x file is migrated
+on first start and kept as `config.v1.yml.bak`. Every key is documented in the
+[usage guide](../docs/NETWORK_COMPRESSION_GUIDE.md#server-configuration). Restart after
+changes; transport settings apply to new connections only, and an active stateful stream
+is never switched midstream.
 
-- `transport.enabled`: enable negotiation for new connections.
-- `transport.batch-wait-ms`: batch delay, bounded by the adapter.
-- `diagnostics.enabled`: transport/cache JSON events.
-- `diagnostics.summary-interval-seconds`: periodic summary interval, bounded to 1–60 seconds.
-- `diagnostics.chunk-details`: optional rate-limited individual full/reference events.
-- `logging.enabled`: complete framed game TX/RX logging after join.
+`/networkcompression` (alias `/netcomp`, permission `solecraft.networkcompression.admin`,
+OP by default): `status`, `stats [player]`, `watch`.
 
-Restart after changing settings. `/networkcompression status` requires
-`solecraft.networkcompression.admin` (OP by default). It reports availability,
-active/pending connections and whether this plugin owns the wire logger.
-Disabling an activated stateful adapter disconnects that connection; reconnecting is
-required to start a fresh stream. Do not hot-swap compression modes midstream.
+## Output
 
-## Logs and interpretation
+- **Console (production):** one line per player every `console.interval-seconds` with the
+  current rate, peak 10 s / 60 s rates, session totals, estimated TCP packets per second and
+  transport state; state lines on activation or for uncompressed clients; a summary with peaks
+  at disconnect.
+- **Debug files (development, `debug.file-logging`):** JSON lines in
+  `plugins/SolecraftNetworkCompression/debug/` with `log` = `network-log` (framed traffic
+  intervals, schema 2, adds peak and TCP estimate fields) or `player-network` (negotiation,
+  cache and terrain-gate events, `neb_summary` counters). These records used to be written to
+  `logs/latest.log`; see the [debug guide](../docs/NETWORK_COMPRESSION_DEBUG.md#2-debug-log-format).
+- **Packet recordings (`debug.packet-recording`):** `debug/packet-recordings/`, see
+  [PACKET_RECORDING.md](../docs/PACKET_RECORDING.md).
 
-Both record streams are in `logs/latest.log` and share `channel_id` for correlation:
+Measurement scope: framed game bytes after join; TCP/IP headers, pre-join login/configuration
+and resource-pack HTTP traffic are excluded. Aggregate-body and avoided-chunk counters are NEB
+internals, not total wire bandwidth.
 
-- `[network-log]`: player/session identifiers, UTC time, cumulative and interval TX/RX
-  bytes, actual interval duration and TX/RX/combined B/s. Includes ordinary packets,
-  custom wrappers and frame lengths after attachment. Counts attempted writes rather
-  than acknowledgements. Excludes pre-join login/configuration, TCP/IP retransmissions
-  and resource-pack HTTP traffic. `neb_handler_present` is not successful negotiation.
-- Version 1.0.1 starts the measurement clock when the handler attaches, reports
-  `attach_delay_ms`, `timer_lag_ms` and `plugin_version`, and uses fixed-delay summaries
-  rather than rapid catch-up records. Compare actual interval durations, not an
-  assumed ten-second window or a short interval presented as a one-second peak.
-- `[player-network]`: offer, handshake acceptance/rejection, activation, cache inventory,
-  reference/full/miss counters, recovery outcomes, aggregate-body bytes, avoided raw
-  chunk-body bytes, periodic summaries, errors and close. Aggregate-body and avoided-body
-  values must not be presented as total wire bandwidth.
-
-Version 1.0.2 adds `chunk_packets_seen`, `chunk_full_total`, `chunk_full_reasons` and
-their interval counterparts, plus `total_normalized`. These cover all chunk decisions,
-including ordinary pre-activation/bundled sends; the legacy `full` counter keeps its
-previous narrower scope. `offered_references` clarifies recovery bookkeeping, not
-success acknowledgements. At activation, `wire_checkpoint_available` indicates whether
-`framed_game_tx_bytes_at_activation`/`framed_game_rx_bytes_at_activation` are present.
-See [the warm-cache investigation](../docs/NETWORK_COMPRESSION_11_5_02.md) for definitions
-and the controlled rejoin test.
-
-Keep complete startup and session logs. On the client, `[neb-client]` records in
-`latestlog.txt` report negotiation, aggregate-body and cache outcomes with their scope.
-Start with one cold join, an app relaunch/warm rejoin, then 60 seconds standing still
-and 60 seconds walking a fixed route. Keep world/view distance/player count constant.
-Verify current terrain after editing a block and switching worlds. Live LDPlayer
-rendering/native/performance checks remain necessary after JVM tests.
+The sections below record the protocol history of earlier versions. Their event names now
+appear in the debug files rather than in `logs/latest.log`.
 
 ## Protocol and limits
 

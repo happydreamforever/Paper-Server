@@ -6,6 +6,8 @@ import io.netty.channel.ChannelHandlerContext;
 import java.lang.reflect.Field;
 import java.time.Instant;
 import java.util.ArrayList;
+import java.util.Collection;
+import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.UUID;
@@ -13,6 +15,9 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
+import java.util.function.Consumer;
+import net.solecraft.networkcompression.metrics.ConnectionMetrics;
+import net.solecraft.networkcompression.metrics.TrafficMeter;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
 import org.bukkit.event.EventPriority;
@@ -23,20 +28,36 @@ import org.bukkit.event.player.PlayerQuitEvent;
 import org.bukkit.plugin.Plugin;
 import org.bukkit.plugin.PluginManager;
 
-/** Embeddable post-framing game traffic logger owned by the consolidated plugin. */
+/**
+ * Attaches the framed-traffic counter to every joining player and owns their {@link ConnectionMetrics}.
+ * Production output is the human-readable console summary at disconnect (live lines come from
+ * {@link ConsoleReporter}); detailed JSON intervals go only to the optional {@link DebugLog}.
+ * Scope: framed game bytes after join; excludes TCP/IP headers, HTTP and login/configuration.
+ */
 public final class NetworkLoggingService implements Listener, AutoCloseable {
     static final String HANDLER_NAME = "solecraft-network-log";
+    static final int DEBUG_SCHEMA = 2;
     private final Plugin plugin;
+    private final DebugLog debugLog;
+    private final long debugIntervalSeconds;
+    private final Consumer<String> console;
     private final Map<UUID, Session> sessions = new ConcurrentHashMap<>();
     private volatile boolean started;
     private String serverVersion = "unknown";
-    private long summaryIntervalSeconds = 10;
 
+    /** Metering only: no console lines and no debug file. */
     public NetworkLoggingService(Plugin plugin) {
-        this.plugin = Objects.requireNonNull(plugin, "plugin");
+        this(plugin, DebugLog.DISABLED, 10, line -> { });
     }
 
-    /** Retire the superseded logger only when consolidated logging was requested. */
+    public NetworkLoggingService(Plugin plugin, DebugLog debugLog, long debugIntervalSeconds, Consumer<String> console) {
+        this.plugin = Objects.requireNonNull(plugin, "plugin");
+        this.debugLog = Objects.requireNonNull(debugLog, "debugLog");
+        this.debugIntervalSeconds = NetworkLogInterval.boundedSummaryIntervalSeconds(debugIntervalSeconds);
+        this.console = Objects.requireNonNull(console, "console");
+    }
+
+    /** Retires the superseded standalone logger, which would install a second counter. */
     public static boolean retireLegacyLogger(PluginManager manager) {
         Plugin legacy = manager.getPlugin("SolecraftNetworkLogging");
         if (legacy == null || !legacy.isEnabled()) return false;
@@ -58,12 +79,20 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         if (started) return;
         started = true;
         serverVersion = plugin.getServer().getVersion();
-        summaryIntervalSeconds = NetworkLogInterval.boundedSummaryIntervalSeconds(
-                plugin.getConfig().getLong("diagnostics.summary-interval-seconds", 10));
         plugin.getServer().getPluginManager().registerEvents(this, plugin);
-        plugin.getLogger().info("[network-log] schema=1; measurement=framed_game_bytes; excludes TCP/IP, HTTP "
-                + "and pre-join traffic; summary_interval_seconds=" + summaryIntervalSeconds);
         plugin.getServer().getOnlinePlayers().forEach(this::attach);
+    }
+
+    /** Metrics of every metered connection; safe from any thread. */
+    public Collection<ConnectionMetrics> activeMetrics() {
+        List<ConnectionMetrics> active = new ArrayList<>();
+        for (Session session : sessions.values()) if (session.attached) active.add(session.metrics);
+        return active;
+    }
+
+    public ConnectionMetrics metrics(UUID playerId) {
+        Session session = sessions.get(playerId);
+        return session == null || !session.attached ? null : session.metrics;
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
@@ -93,8 +122,7 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
             Session session = new Session(player.getUniqueId(), player.getName(), channel);
             channel.eventLoop().execute(() -> attachOnEventLoop(session));
         } catch (ReflectiveOperationException | RuntimeException failure) {
-            plugin.getLogger().warning("[network-log] attach_failed player_uuid=" + player.getUniqueId()
-                    + " error=" + failure.getClass().getSimpleName());
+            plugin.getLogger().warning("Traffic metering unavailable for " + player.getName() + ": " + failure.getClass().getSimpleName());
         }
     }
 
@@ -102,20 +130,27 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         Channel channel = session.channel;
         if (!started || !plugin.isEnabled() || !channel.isActive()) return;
         if (channel.pipeline().context("splitter") == null || channel.pipeline().context("prepender") == null) {
-            session.emit("attach_failed", "unsupported_pipeline");
+            session.emitDebug("attach_failed", "unsupported_pipeline");
             return;
         }
         if (channel.pipeline().context(HANDLER_NAME) != null) {
-            session.emit("attach_failed", "handler_already_present");
+            session.emitDebug("attach_failed", "handler_already_present");
             return;
         }
         Session previous = sessions.put(session.playerId, session);
         if (previous != null) closeOnEventLoop(previous, "replaced_connection");
+        session.metrics = ConnectionMetrics.attach(channel, session.playerId, session.playerName);
+        session.counter = new TrafficCounter(session.metrics.meter());
         channel.pipeline().addBefore("splitter", HANDLER_NAME, session.counter);
         session.beginMeasurement(System.nanoTime());
-        session.emit("session_start", "game_phase_only");
-        session.timer = channel.eventLoop().scheduleWithFixedDelay(session::emitPeriodicSummary,
-                summaryIntervalSeconds, summaryIntervalSeconds, TimeUnit.SECONDS);
+        session.attached = true;
+        session.emitDebug("session_start", "game_phase_only");
+        session.tickTask = channel.eventLoop().scheduleAtFixedRate(() -> session.metrics.tick(System.nanoTime()),
+                1, 1, TimeUnit.SECONDS);
+        if (debugLog.enabled()) {
+            session.debugTask = channel.eventLoop().scheduleWithFixedDelay(session::emitPeriodicSummary,
+                    debugIntervalSeconds, debugIntervalSeconds, TimeUnit.SECONDS);
+        }
         channel.closeFuture().addListener(ignored -> session.close("channel_closed"));
     }
 
@@ -127,8 +162,7 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         try {
             session.channel.eventLoop().execute(() -> session.close(reason));
         } catch (RejectedExecutionException shuttingDown) {
-            plugin.getLogger().warning("[network-log] cleanup_skipped player_uuid=" + session.playerId
-                    + " reason=event_loop_stopped");
+            plugin.getLogger().warning("Traffic metering cleanup skipped for " + session.playerName + ": event loop stopped");
         }
     }
 
@@ -150,13 +184,16 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         final UUID sessionId = UUID.randomUUID();
         final String playerName;
         final Channel channel;
-        final TrafficCounter counter = new TrafficCounter();
         final long attachRequestedNanos = System.nanoTime();
+        volatile ConnectionMetrics metrics;
+        volatile boolean attached;
+        TrafficCounter counter;
         long measurementStartNanos;
         long previousNanos;
         long previousTxBytes;
         long previousRxBytes;
-        ScheduledFuture<?> timer;
+        ScheduledFuture<?> tickTask;
+        ScheduledFuture<?> debugTask;
         boolean measurementStarted;
         boolean closed;
 
@@ -172,22 +209,24 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
             measurementStarted = true;
         }
 
-        void emit(String action, String reason) {
-            emit(action, reason, 0L);
+        void emitDebug(String action, String reason) {
+            emitDebug(action, reason, 0L);
         }
 
         void emitPeriodicSummary() {
-            emit("summary", "periodic", TimeUnit.SECONDS.toNanos(summaryIntervalSeconds));
+            emitDebug("summary", "periodic", TimeUnit.SECONDS.toNanos(debugIntervalSeconds));
         }
 
-        void emit(String action, String reason, long expectedIntervalNanos) {
+        void emitDebug(String action, String reason, long expectedIntervalNanos) {
+            if (!debugLog.enabled()) return;
             long now = System.nanoTime();
             if (!measurementStarted) beginMeasurement(now);
+            long tx = counter == null ? 0 : counter.txBytes();
+            long rx = counter == null ? 0 : counter.rxBytes();
             NetworkLogInterval interval = NetworkLogInterval.between(attachRequestedNanos, measurementStartNanos,
-                    previousNanos, now, expectedIntervalNanos, previousTxBytes, previousRxBytes,
-                    counter.txBytes(), counter.rxBytes());
+                    previousNanos, now, expectedIntervalNanos, previousTxBytes, previousRxBytes, tx, rx);
             JsonObject output = new JsonObject();
-            output.addProperty("schema", 1);
+            output.addProperty("schema", DEBUG_SCHEMA);
             output.addProperty("time_utc", Instant.now().toString());
             output.addProperty("action", action);
             output.addProperty("reason", reason);
@@ -209,8 +248,9 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
             output.addProperty("tx_Bps", interval.txBytesPerSecond());
             output.addProperty("rx_Bps", interval.rxBytesPerSecond());
             output.addProperty("combined_Bps", interval.combinedBytesPerSecond());
+            if (metrics != null) addMeterFields(output, metrics.meter().snapshot(now));
             output.addProperty("neb_handler_present", channel.pipeline().context("solecraft-neb") != null);
-            plugin.getLogger().info("[network-log] " + output);
+            debugLog.write("network-log", output);
             previousNanos = now;
             previousTxBytes = interval.txBytes();
             previousRxBytes = interval.rxBytes();
@@ -219,11 +259,32 @@ public final class NetworkLoggingService implements Listener, AutoCloseable {
         void close(String reason) {
             if (closed) return;
             closed = true;
-            if (timer != null) timer.cancel(false);
-            emit("session_end", reason);
+            if (tickTask != null) tickTask.cancel(false);
+            if (debugTask != null) debugTask.cancel(false);
+            emitDebug("session_end", reason);
+            if (attached) {
+                TrafficMeter.Snapshot last = metrics.tick(System.nanoTime());
+                console.accept(TrafficFormat.sessionEndLine(metrics, last, reason));
+            }
             ChannelHandlerContext installed = channel.pipeline().context(HANDLER_NAME);
             if (installed != null && installed.handler() == counter) channel.pipeline().remove(counter);
             sessions.remove(playerId, this);
         }
+    }
+
+    /** Peak and packet-rate fields added to every debug interval record (schema 2). */
+    static void addMeterFields(JsonObject output, TrafficMeter.Snapshot snapshot) {
+        for (TrafficMeter.Peak peak : snapshot.peaks()) {
+            String prefix = "peak_" + peak.seconds() + "s_";
+            output.addProperty(prefix + "Bps", peak.combinedBytesPerSecond());
+            output.addProperty(prefix + "tx_Bps", peak.txBytesPerSecond());
+            output.addProperty(prefix + "rx_Bps", peak.rxBytesPerSecond());
+            output.addProperty(prefix + "end_session_second", peak.endSecond());
+        }
+        output.addProperty("tx_frames", snapshot.txFrames());
+        output.addProperty("rx_reads", snapshot.rxReads());
+        output.addProperty("tx_segments_estimate", snapshot.txSegments());
+        output.addProperty("rx_segments_estimate", snapshot.rxSegments());
+        output.addProperty("tcp_ip_header_bytes_estimate", snapshot.estimatedHeaderBytes());
     }
 }

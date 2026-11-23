@@ -18,6 +18,8 @@ import net.minecraft.resources.Identifier;
 import net.minecraft.server.Bootstrap;
 import net.minecraft.server.level.*;
 import net.minecraft.server.network.*;
+import net.solecraft.networkcompression.metrics.ConnectionMetrics;
+import net.solecraft.networkcompression.metrics.ConnectionMetrics.TransportView;
 import net.solecraft.networkcompression.transport.wire.*;
 import org.junit.jupiter.api.*;
 import static org.junit.jupiter.api.Assertions.*;
@@ -576,6 +578,22 @@ class NebPipelineTest {
         ByteBuf config = Unpooled.wrappedBuffer(new byte[]{7,1,2,3}); channel.writeOutbound(config);
         ByteBuf actual = channel.readOutbound();
         try { assertEquals(4, actual.readableBytes()); assertEquals(7, actual.readByte()); } finally { actual.release(); }
+    }
+    @Test void transportStateIsPublishedForConsoleReportsThroughClose() {
+        var metrics = ConnectionMetrics.get(channel);
+        assertNotNull(metrics, "the adapter attaches shared metrics to its channel");
+        assertEquals(TransportView.State.NEGOTIATING, metrics.transport().state());
+        enable();
+        assertEquals(TransportView.State.ACTIVE, metrics.transport().state());
+        assertEquals(1, metrics.transport().protocol());
+        assertTrue(channel.writeInbound(ServerboundConfigurationAcknowledgedPacket.INSTANCE)); channel.readInbound();
+        assertEquals(TransportView.State.CLOSED, metrics.transport().state());
+    }
+    @Test void neverActivatedConnectionStaysUncompressedAfterClose() {
+        readOutbound();
+        var metrics = ConnectionMetrics.get(channel);
+        assertTrue(channel.writeInbound(ServerboundConfigurationAcknowledgedPacket.INSTANCE)); channel.readInbound();
+        assertEquals(TransportView.State.UNCOMPRESSED, metrics.transport().state());
     }
     @Test void configurationAcknowledgementPassesThroughAndRetiresAdapter() {
         enable();

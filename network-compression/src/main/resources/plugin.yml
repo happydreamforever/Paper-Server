@@ -2,14 +2,14 @@ name: SolecraftNetworkCompression
 version: '${version}'
 main: net.solecraft.networkcompression.NetworkCompressionPlugin
 api-version: '1.21.11'
-description: Negotiated NEB transport, persistent chunk reuse and framed traffic diagnostics
+description: Negotiated NEB transport, persistent chunk reuse and live traffic reporting
 softdepend: [SolecraftNetworkLogging]
-libraries:
-  - com.github.luben:zstd-jni:1.5.7-6
+# Zstd (zstd-jni) is bundled inside this JAR; no `libraries:` download is needed.
 commands:
   networkcompression:
-    description: Show negotiated transport status
-    usage: /networkcompression status
+    description: Show compression status and live per-player traffic
+    usage: /<command> [status|stats [player]|watch]
+    aliases: [netcomp]
     permission: solecraft.networkcompression.admin
 permissions:
   solecraft.networkcompression.admin:
