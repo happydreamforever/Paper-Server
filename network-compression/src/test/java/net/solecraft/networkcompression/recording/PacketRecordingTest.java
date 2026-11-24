@@ -37,7 +37,8 @@ class PacketRecordingTest {
   Path file=null;
   for(int i=0;i<200;i++){
    try(var files=Files.list(directory)){file=files.filter(f->f.toString().endsWith(".scpr.txt")).findFirst().orElse(null);}
-   if(file!=null)break; Thread.sleep(25);
+   // On Windows the summary file can be listed before its text has been written.
+   if(file!=null&&Files.readString(file).contains("dropped_records="))break; Thread.sleep(25);
   }
   assertNotNull(file,"capture worker must drain and close on disconnect");
   assertTrue(Files.readString(file).contains("dropped_records=1"));
