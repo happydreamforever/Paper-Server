@@ -40,6 +40,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String COMPACT_AGGREGATE = "neb:a";
     public static final String COMPACT_CAPABILITY = "neb:compact_aggregate_v1";
     public static final String FIELD_CAPABILITY = "neb:field_codec_v1";
+    /**
+     * Client accepts vanilla bundles, cache references and keep-alives inside aggregates, so they
+     * stop costing one network frame (and TCP packet) each. Offered by solecraft.10 and later.
+     */
+    public static final String INLINE_CAPABILITY = "neb:inline_frames_v1";
     public static final int IDENTIFIER_BYTES_SAVED = AGGREGATE.length() - COMPACT_AGGREGATE.length();
     public static final String HELLO = "neb:paper_handshake";
     public static final String EARLY_CAPABILITY = "neb:early_transport_v1";
@@ -52,6 +57,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         "minecraft:login", "minecraft:respawn", "minecraft:disconnect",
         "minecraft:start_configuration", "minecraft:transfer", "minecraft:keep_alive", "minecraft:chunk_batch_start",
         "minecraft:chunk_batch_finished", "minecraft:player_position", "minecraft:player_chat", "minecraft:system_chat");
+    /** Barriers that an inline-capable client receives inside the aggregate stream instead. */
+    private static final Set<String> INLINE_INSTEAD_OF_BARRIER = Set.of("minecraft:keep_alive");
     private record Outbound(String type, byte[] body, ChannelPromise promise) {}
     private record Reference(ServerLevel world, long hash) {}
     private enum FullChunkReason {
@@ -79,7 +86,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         }
         public Options {
             summarySeconds = Math.max(1, Math.min(60, summarySeconds));
-            batchWaitMillis = Math.max(1, Math.min(50, batchWaitMillis));
+            batchWaitMillis = Math.max(1, Math.min(250, batchWaitMillis));
             initialTerrainWaitMillis = Math.max(1000, Math.min(60000, initialTerrainWaitMillis));
             Objects.requireNonNull(debugLog, "debugLog"); Objects.requireNonNull(console, "console");
             Objects.requireNonNull(recording, "recording");
@@ -107,10 +114,20 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private io.netty.util.concurrent.ScheduledFuture<?> logTask;
     private NebCompression compression;
     private boolean compactOffered, compactSelected, fieldsOffered, fieldsSelected;
+    /** Inline frames are decided at install time from the client's advertisement and config. */
+    private boolean inlineFrames, inlineBundle;
+    private long inlineFramesSent;
     private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
     private long entityDeltaFrames, fieldInputBytesAvoided;
     private long inboundBatches;
     private BloomFilter<Long> bloom;
+    /**
+     * Hashes the client cached during this session (neb:chunk_cache_update). Kept exactly instead
+     * of being added to the join manifest, so solecraft.10+ clients can send a manifest sized to
+     * their cache without it filling up during long sessions.
+     */
+    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet announced = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    static final int MAX_ANNOUNCED = 65_536;
     private ServerLevel world;
     private long window = System.nanoTime(), receivedBytes;
     private int requests, controls;
@@ -149,11 +166,16 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         return install(listener, options, earlyCapable, compactCapable, false);
     }
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable, boolean compactCapable, boolean fieldCapable) {
+        return install(listener, options, earlyCapable, compactCapable, fieldCapable, false);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
+                                             boolean compactCapable, boolean fieldCapable, boolean inlineCapable) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
         handler.earlyCapable = earlyCapable;
         handler.compactOffered = compactCapable;
         handler.fieldsOffered = compactCapable && fieldCapable;
+        handler.inlineFrames = inlineCapable;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -175,6 +197,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 out.addProperty("field_codec_offered", handler.fieldsOffered); out.addProperty("cache_namespace", handler.serverId);
                 out.addProperty("compact_headers_offered", compactCapable);
                 out.addProperty("early_transport_capable", earlyCapable);
+                out.addProperty("inline_frames_offered", handler.inlineFrames);
                 out.addProperty("initial_terrain_timeout_ms", options.initialTerrainWaitMillis());
             });
         });
@@ -222,7 +245,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         // A connection that never activated stays "uncompressed" after close, not "closed NEB".
         TransportView.State state = closed ? (everEnabled ? TransportView.State.CLOSED : TransportView.State.UNCOMPRESSED)
             : enabled ? TransportView.State.ACTIVE : waitingNotice ? TransportView.State.UNCOMPRESSED : TransportView.State.NEGOTIATING;
-        metrics.transport(new TransportView(state, selectedProtocol(), compactSelected, fieldsSelected, hits, full, misses, avoidedBytes));
+        metrics.transport(new TransportView(state, selectedProtocol(), compactSelected, fieldsSelected, inlineFrames,
+            hits, full, misses, avoidedBytes));
     }
     private void console(String message) {
         options.console().accept(listener.player.getScoreboardName() + ": " + message);
@@ -268,21 +292,31 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             }
         }
         if ("minecraft:bundle_delimiter".equals(type)) {
-            // Delimiters are pipeline structure, never gameplay packets. Keep the
-            // complete vanilla bundle unchanged: aggregating only its members
-            // would defer their replay until after the vanilla bundle is closed.
-            // Track opening delimiters before negotiation as well, so an ACK
-            // received between writes cannot enable aggregation halfway through.
+            // Delimiters are pipeline structure, never gameplay packets. Aggregating
+            // only the members would defer their replay until after the vanilla
+            // bundle is closed, so a bundle travels either completely ordinary or,
+            // for inline-capable clients, completely inside the aggregate stream:
+            // those clients expand aggregates before vanilla's bundler, which then
+            // sees the original delimiter/member sequence. The opening delimiter
+            // decides (also before negotiation, so an ACK received between writes
+            // cannot switch modes halfway through a bundle).
+            boolean opening = !passingBundle;
+            passingBundle = opening;
+            if (opening) inlineBundle = enabled && inlineFrames;
+            boolean inline = inlineBundle;
+            if (!opening) inlineBundle = false;
+            if (inline) { inlineFramesSent++; enqueue(ctx, type, copy, source, promise); return; }
             flushPending();
-            passingBundle = !passingBundle;
             ctx.write(message, promise);
             return;
         }
-        if (!enabled || passingBundle) {
+        if (!enabled || (passingBundle && !inlineBundle)) {
             if (chunkPacket) recordFullChunk(!enabled ? FullChunkReason.PRE_ACTIVATION : FullChunkReason.BUNDLE_PASSTHROUGH, copy);
             ctx.write(message, promise); return;
         }
-        if (type == null || BARRIERS.contains(type)) {
+        boolean inlineBarrier = inlineFrames && type != null && INLINE_INSTEAD_OF_BARRIER.contains(type);
+        if (inlineBarrier) inlineFramesSent++;
+        if (type == null || (BARRIERS.contains(type) && !inlineBarrier)) {
             flushPending();
             if ("minecraft:respawn".equals(type)) {
                 transitioning = true; references.clear(); suppressed.clear();
@@ -298,20 +332,29 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             flushPending(); ctx.write(message, promise); return;
         }
         if (chunkPacket) {
-            FullChunkReason reason = tryReference(copy, promise);
+            // Inside an (inline) vanilla bundle the snapshot stays complete: a
+            // reference would be replayed outside the bundle's atomic delivery.
+            FullChunkReason reason = passingBundle ? FullChunkReason.BUNDLE_PASSTHROUGH : tryReference(copy, promise);
             if (reason == null) { source.release(); return; }
             full++;
             publishTransport();
             recordFullChunk(reason, copy);
         }
-        int length = copy.readableBytes();
-        if (length > 256 * 1024) { flushPending(); ctx.write(message, promise); return; }
-        if (pendingBytes + length + 512 > 256 * 1024 || pending.size() >= 256) flushPending();
-        byte[] body = new byte[length]; copy.readBytes(body); source.release();
-        pending.add(new Outbound(type, body, promise)); pendingBytes += length + 8;
-        if (flushTask == null) flushTask = ctx.executor().schedule(() -> {
+        enqueue(ctx, type, copy, source, promise);
+    }
+    /** Moves one encoded packet body into the next aggregate and releases the encoded original. */
+    private void enqueue(ChannelHandlerContext ctx, String type, ByteBuf body, ByteBuf source, ChannelPromise promise) {
+        int length = body.readableBytes();
+        if (length > 256 * 1024) { flushPending(); ctx.write(source, promise); return; }
+        byte[] bytes = new byte[length]; body.readBytes(bytes); source.release();
+        enqueue(type, bytes, promise);
+    }
+    private void enqueue(String type, byte[] body, ChannelPromise promise) {
+        if (pendingBytes + body.length + 512 > 256 * 1024 || pending.size() >= 256) flushPending();
+        pending.add(new Outbound(type, body, promise)); pendingBytes += body.length + 8;
+        if (flushTask == null) flushTask = context.executor().schedule(() -> {
             flushTask = null;
-            try { flushPending(); ctx.flush(); } catch (RuntimeException failure) { fail(failure); }
+            try { flushPending(); context.flush(); } catch (RuntimeException failure) { fail(failure); }
         }, options.batchWaitMillis(), TimeUnit.MILLISECONDS);
     }
     /** Starts at the first chunk-batch boundary; gameplay ordering stays intact.
@@ -398,18 +441,24 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** A null result means a reference was written; otherwise explains the full snapshot. */
     private FullChunkReason tryReference(ByteBuf packetBody, ChannelPromise promise) {
         if (transitioning) return FullChunkReason.WORLD_TRANSITION;
-        if (bloom == null) return FullChunkReason.NO_MANIFEST;
+        if (bloom == null && announced.isEmpty()) return FullChunkReason.NO_MANIFEST;
         if (packetBody.readableBytes() <= 8) return FullChunkReason.INVALID_SNAPSHOT;
         int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
         byte[] snapshot = new byte[packetBody.readableBytes() - 8]; packetBody.getBytes(start + 8, snapshot);
         long hash = snapshotHash(snapshot);
         if (suppressed.contains(hash)) return FullChunkReason.HASH_SUPPRESSED;
-        if (!bloom.mightContain(hash)) return FullChunkReason.HASH_NOT_ADVERTISED;
+        if (!announced.contains(hash) && (bloom == null || !bloom.mightContain(hash))) return FullChunkReason.HASH_NOT_ADVERTISED;
         long position = ((long) z << 32) | (x & 0xffffffffL);
         if (references.size() >= 4096 && !references.containsKey(position)) return FullChunkReason.REFERENCE_LIMIT;
         references.put(position, new Reference(world, hash));
-        flushPending();
-        writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
+        if (inlineFrames) {
+            // Same 16-byte body as the ordinary payload, decoded by the client's payload registry.
+            inlineFramesSent++;
+            enqueue("neb:chunk_hash", ByteBuffer.allocate(16).putInt(x).putInt(z).putLong(hash).array(), promise);
+        } else {
+            flushPending();
+            writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
+        }
         hits++; avoidedBytes += snapshot.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_reference", false, out -> {
@@ -507,6 +556,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     publishTransport();
                     console("compression active (protocol " + selectedProtocol()
                         + (compactSelected ? ", compact headers" : "") + (fieldsSelected ? ", field codec" : "")
+                        + (inlineFrames ? ", inline frames" : "")
                         + (bloom != null ? ", terrain cache manifest received" : ", no terrain cache manifest yet")
                         + (earlyCapable && initialWaitStarted != 0
                             ? String.format(Locale.ROOT, ", terrain held %.1f s", (System.nanoTime() - initialWaitStarted) / 1e9) : "")
@@ -515,6 +565,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                         out.addProperty("cache_filter_present", bloom != null); out.addProperty("compression", "zstd"); out.addProperty("batch_wait_ms", options.batchWaitMillis());
                         out.addProperty("protocol", selectedProtocol()); out.addProperty("compact_headers", compactSelected);
                         out.addProperty("field_codec", fieldsSelected);
+                        out.addProperty("inline_frames", inlineFrames);
                         out.addProperty("aggregate_channel", aggregateChannel());
                         out.addProperty("early_transport_capable", earlyCapable);
                         out.addProperty("initial_terrain_queued_packets", initialTerrain.size());
@@ -534,14 +585,17 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 int size = data.readVarInt();
                 if (size < 6 || size > 24576 || size != data.readableBytes()) throw new DecoderException("Invalid NEB manifest size");
                 byte[] bytes = new byte[size]; data.readBytes(bytes); bloom = readBloom(bytes);
+                announced.clear(); // a refreshed manifest already holds every hash the client still has
                 networkLog("cache_manifest", false, out -> {
                     out.addProperty("filter_bytes", size); out.addProperty("estimated_false_positive_probability", bloom.expectedFpp());
                 });
             } else if (enabled && type.equals("neb:chunk_cache_update")) {
                 int count = data.readVarInt();
                 if (count < 0 || count > 128 || data.readableBytes() != count * 8) throw new DecoderException("Invalid cache update batch");
-                if (bloom == null) bloom = BloomFilter.create(Funnels.longFunnel(), 16384, .01);
-                for (int i = 0; i < count; i++) bloom.put(data.readLong());
+                for (int i = 0; i < count; i++) {
+                    long hash = data.readLong();
+                    if (announced.size() < MAX_ANNOUNCED) announced.add(hash);
+                }
                 announcedHashes += count;
             } else if (enabled && (type.equals(AGGREGATE) || type.equals(COMPACT_AGGREGATE))) {
                 if (!type.equals(aggregateChannel())) throw new DecoderException("Aggregate envelope differs from negotiated protocol");
@@ -730,7 +784,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         initialTerrainBytes = 0;
         if (flushTask != null) flushTask.cancel(false);
         if (logTask != null) logTask.cancel(false);
-        pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null;
+        pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null; announced.clear();
         entitySyncCodec.clear();
         if (compression != null) compression.close();
         publishTransport();
@@ -809,6 +863,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             out.addProperty("aggregate_channel", aggregateChannel()); out.addProperty("compact_headers", compactSelected);
             out.addProperty("protocol", selectedProtocol()); out.addProperty("field_codec", fieldsSelected);
             out.addProperty("entity_delta_frames", entityDeltaFrames);
+            out.addProperty("inline_frames", inlineFrames);
+            out.addProperty("inline_frames_sent", inlineFramesSent);
             out.addProperty("field_codec_input_bytes_avoided", fieldInputBytesAvoided);
             out.addProperty("tx_aggregate_input_bytes_before_fields", aggregateRaw + fieldInputBytesAvoided);
             out.addProperty("tx_aggregate_input_bytes", aggregateRaw);

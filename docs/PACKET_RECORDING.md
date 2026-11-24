@@ -1,6 +1,6 @@
 # Compression recording test (step 1)
 
-Current switches and file locations (plugin 1.1.0 / solecraft.9) are summarized in the
+Current switches and file locations (plugin 1.2.0 / solecraft.10) are summarized in the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md#4-packet-recordings). Recording is OFF by default. Use a test account and world: these files contain raw, unredacted packet data, possibly including chat, commands, coordinates, inventory and plugin payloads. Share recordings privately. No encryption keys are recorded by these hooks.
 
 ## Build on Windows PowerShell
@@ -20,7 +20,7 @@ Server, from Paper-Server (separate invocations):
 ```powershell
 .\gradlew.bat applyPatches --no-daemon --no-configuration-cache
 .\gradlew.bat :network-compression:jar --no-daemon --no-configuration-cache
-Copy-Item .\network-compression\build\libs\solecraft-network-compression-1.1.0.jar .\run\plugins\ -Force
+Copy-Item .\network-compression\build\libs\solecraft-network-compression-1.2.0.jar .\run\plugins\ -Force
 ```
 
 Stop the server before replacing its plugin. Keep exactly one version of this plugin in plugins.
@@ -47,7 +47,7 @@ After testing, set both options back to false, then restart. Recording files per
 
 ## Scope and limits
 
-Each connection gets its own timestamp/channel-named `.scpr` file and a `.scpr.txt` completion report. A connection records at most the configured limit (default 64 MB; recording stops once it is reached), with a 16-record queue, and rejects individual records over 2 MiB. Overflow drops recording records and increments `dropped_records`; gameplay packets are not dropped. A background daemon writes files. Abrupt process termination may leave an incomplete final record and no completion report. Nonzero drops mean the recording is incomplete and must not support exact whole-session savings claims.
+Each connection gets its own timestamp/channel-named `.scpr` file and a `.scpr.txt` completion report. A connection records at most the configured limit (default 64 MB; recording stops once it is reached), with a writer queue bounded at 16 MiB (1.1.0 and older: 16 records, which dropped records during chunk bursts), and rejects individual records over 2 MiB. Overflow drops recording records and increments `dropped_records`; gameplay packets are not dropped. A background daemon writes files. Abrupt process termination may leave an incomplete final record and no completion report. Nonzero drops mean the recording is incomplete and must not support exact whole-session savings claims.
 
 Server views:
 - `original_packet_with_id`, S2C: serialized play packets before cache substitution, canonicalization and aggregation; includes packet ID. Type is the Minecraft packet identifier; the protocol/version is Minecraft Java 1.21.11. These are attempted outgoing packets, not TCP delivery acknowledgments.

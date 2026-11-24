@@ -7,11 +7,13 @@ import org.bukkit.configuration.ConfigurationSection;
 
 /** Typed, bounded view of config.yml, the plugin's only settings source. */
 public record PluginSettings(boolean transportEnabled, int batchWaitMillis, boolean earlyTerrainGate,
-                             int initialTerrainWaitMillis, boolean compactHeaders, boolean fieldCodec,
+                             int initialTerrainWaitMillis, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames,
                              boolean consoleEnabled, int consoleIntervalSeconds, long consoleQuietBelowBytesPerSecond,
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes) {
-    public static final int CONFIG_VERSION = 2;
+    public static final int CONFIG_VERSION = 3;
+    /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
+    public static final int RECOMMENDED_BATCH_WAIT_MS = 100;
     /** Deprecated JVM switch from 1.0.x; still honoured so old launch scripts keep recording. */
     public static final String LEGACY_RECORDING_PROPERTY = "solecraft.recordPackets";
     private static final long MB = 1_000_000L;
@@ -20,11 +22,12 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
     public static PluginSettings read(Configuration config) {
         return new PluginSettings(
             config.getBoolean("transport.enabled", true),
-            clamp(config.getInt("transport.batch-wait-ms", 20), 1, 50),
+            clamp(config.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS), 1, 250),
             config.getBoolean("transport.early-terrain-gate", true),
             clamp(config.getInt("transport.initial-terrain-wait-ms", 15000), 1000, 60000),
             config.getBoolean("transport.compact-headers", true),
             config.getBoolean("transport.field-codec", true),
+            config.getBoolean("transport.inline-frames", true),
             config.getBoolean("console.enabled", true),
             clamp(config.getInt("console.interval-seconds", 10), 0, 3600),
             Math.max(0L, config.getLong("console.quiet-below-bytes-per-second", 0L)),
@@ -41,8 +44,40 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         return !storedValues.contains("config-version", true);
     }
 
+    /** Layout version of a stored file: 1 for 1.0.x files without {@code config-version}. */
+    public static int storedVersion(ConfigurationSection storedValues) {
+        return isLegacy(storedValues) ? 1 : storedValues.getInt("config-version", 1);
+    }
+
     /**
-     * Copies a 1.0.x file's choices into a freshly written version-2 config. The old
+     * Copies an older file's choices into a freshly written current template, so the file gains
+     * new keys and up-to-date comments while every value the user set is kept. Returns
+     * human-readable notes for the startup log.
+     */
+    public static List<String> migrate(ConfigurationSection stored, Configuration target) {
+        List<String> notes = new ArrayList<>(isLegacy(stored) ? migrateLegacy(stored, target) : List.of());
+        if (!isLegacy(stored)) {
+            for (String key : stored.getKeys(true)) {
+                if (key.equals("config-version") || stored.isConfigurationSection(key)) continue;
+                if (target.contains(key, true)) target.set(key, stored.get(key));
+                else notes.add(key + " is no longer used and was removed");
+            }
+        }
+        if (!stored.contains("transport.inline-frames", true)) {
+            notes.add("transport.inline-frames = " + target.getBoolean("transport.inline-frames")
+                + " (new: bundles, cache references and keep-alives ride inside aggregates for solecraft.10+ clients)");
+        }
+        int batch = target.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS);
+        if (batch < RECOMMENDED_BATCH_WAIT_MS) {
+            notes.add("transport.batch-wait-ms is " + batch + "; " + RECOMMENDED_BATCH_WAIT_MS
+                + " is now recommended for lower bandwidth (1-250 allowed). Your value was kept.");
+        }
+        target.set("config-version", CONFIG_VERSION);
+        return notes;
+    }
+
+    /**
+     * Copies a 1.0.x file's choices into a freshly written current template. The old
      * {@code diagnostics.enabled} printed JSON to the console; JSON now goes to optional debug
      * files, so it is not carried over. Returns human-readable notes for the startup log.
      */

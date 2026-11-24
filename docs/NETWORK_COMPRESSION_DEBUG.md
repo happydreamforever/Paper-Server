@@ -1,6 +1,6 @@
 # Network compression: debug guide
 
-For server plugin 1.1.0 and client mod solecraft.9. Read the [usage guide](NETWORK_COMPRESSION_GUIDE.md)
+For server plugin 1.2.0 and client mod solecraft.10. Read the [usage guide](NETWORK_COMPRESSION_GUIDE.md)
 first. This file is identical in Paper-Server and Amethyst-Android.
 
 ## 1. Turn debug output on (and off again)
@@ -51,12 +51,12 @@ Most useful `network-log` fields:
 
 | Event | Meaning |
 |---|---|
-| `neb_offer` | Server offered the transport (protocol, cache namespace, terrain gate). Sent to every client, vanilla too. |
+| `neb_offer` | Server offered the transport (protocol, cache namespace, terrain gate, `inline_frames_offered`). Sent to every client, vanilla too. |
 | `neb_handshake_accepted` / `neb_handshake_rejected` | Client answered; rejected means version mismatch or a bad reply. |
 | `cache_manifest` | Client uploaded its cache inventory (Bloom filter size, false-positive rate). |
 | `neb_initial_terrain_wait` / `neb_initial_terrain_released` | Terrain gate: `reason` is `transport_ready` (good), `timeout`, `queue_limit` or `protocol_transition`; also `wait_ms` and `held_packets`. |
-| `neb_enabled` | Transport active: protocol, compact headers, field codec, bytes sent before activation. |
-| `neb_summary` | Periodic counters: refs/full/misses, aggregate bytes, `chunk_full_reasons`, avoided chunk bytes. |
+| `neb_enabled` | Transport active: protocol, compact headers, field codec, `inline_frames`, `batch_wait_ms`, bytes sent before activation. |
+| `neb_summary` | Periodic counters: refs/full/misses, aggregate bytes, `chunk_full_reasons`, avoided chunk bytes, `inline_frames_sent` (bundle delimiters, cache references and keep-alives that rode inside batches instead of separate packets). |
 | `neb_waiting_for_client` | No activation 10 s after the offer (`awaiting`: `compatible_handshake` or `ack`). |
 | `neb_world_change` | Dimension change; references restart for the new world. |
 | `chunk_full`, `chunk_reference` | Per chunk (only with `debug.chunk-details`; at most 20 per 10 s). |
@@ -89,7 +89,9 @@ for line in open(sys.argv[1]):
 | Startup: `NEB transport disabled: ...UnsatisfiedLinkError...` | The bundled Zstd native could not load: unusual OS/CPU, or another plugin already loaded zstd-jni. | The plugin bundles natives for Windows x64/x86/arm64, Linux x64/arm64 and more, and macOS. Remove other plugins that ship zstd-jni. Players can still join, uncompressed. |
 | Startup: `NEB transport requires Paper 1.21.11` | Wrong server version. | This plugin uses 1.21.11 internals only. |
 | `NEB adapter already owns the connection ...; duplicate installation skipped` | The server jar has NEB built into its core (old `feature/neb-integration` builds). | Run a server built from this branch, or don't install the plugin on that build. |
-| `Player: no compressed transport after 10 s (vanilla client or an old mod)` | The client has no NEB mod or an old APK. | Client `latestlog.txt` should contain `neb-fabric 1.21.11-2+solecraft.9` and `NEB initialized`. Reinstall the APK; check `<gameDir>/mods/amethyst-neb.jar` exists. |
+| `Player: no compressed transport after 10 s (vanilla client or an old mod)` | The client has no NEB mod or an old APK. | Client `latestlog.txt` should contain `neb-fabric 1.21.11-2+solecraft.10` and `NEB initialized`. Reinstall the APK; check `<gameDir>/mods/amethyst-neb.jar` exists. |
+| Activation line lacks `inline frames` | Old client (solecraft.9 or earlier), or `transport.inline-frames: false`. | The client log lists the mod version at startup. In the 11.23.01 test the phone still ran solecraft.8 with a separate `fabric-api` mod although the server was new: the APK was not rebuilt from the current checkout or not reinstalled. Check `git log -1` in the client checkout and the version inside `app_pojavlauncher\src\main\assets\amethyst_screens_mod\mods\1.21.11\amethyst-neb.jar` (`fabric.mod.json`), then `adb install -r` the new APK. |
+| Tab-list ping is higher than before | Keep-alives wait in the batches (server `batch-wait-ms`, client `uploadBatchMs`). | Expected: up to the sum of both windows. Actions are not delayed; lower the windows if a plugin relies on exact ping. |
 | `... handshake done but the client never confirmed (ACK)` | The client's Zstd self-test failed, or it is stuck before the ACK. | Client log: `[NEB] Zstd native library unavailable`. Use the matching APK; the Android natives come from the APK. |
 | Client log lacks `[NEB] compression active` but the server says active | The client log was taken before the join finished. | Rejoin and collect the logs after `transport_enabled`. |
 | Many `full` chunks, few `refs` | New terrain, or changed chunks. | In `neb_summary`, read `chunk_full_reasons`: `hash_not_advertised` = not cached or changed since cached; `no_manifest` = client cache off or manifest not sent yet; `pre_activation` = terrain sent before activation (gate off or timed out); `world_transition`, `reference_limit`, `invalid_snapshot`. |
@@ -98,7 +100,8 @@ for line in open(sys.argv[1]):
 | `neb_error` then disconnect | Malformed or oversized compressed frame. | `reason` names the check that failed. Collect both debug logs and, if possible, recordings. |
 | `fabric-api-neb.jar.disabled-by-neb` in `mods/` | Normal after upgrading from solecraft.8. | NEB nests its Fabric API modules. If another mod needs full Fabric API, the installer keeps the old jar. |
 | `debug-log` line with `dropped_lines` | The disk could not keep up. | Turn `chunk-details` off, or test fewer players at once. |
-| Recording has no `.scpr.txt` | The session was still open, or the process stopped abruptly. | Disconnect normally and wait for `[packet-recording] finished`. |
+| Recording has no `.scpr.txt` | The session was still open, or the process stopped abruptly. | Disconnect normally and wait for `Packet recording finished` (server) or `[NEB] packet recording finished` (client). |
+| `.scpr.txt` has `dropped_records` above 0 | The writer fell more than 16 MiB behind (1.1.0 and older dropped after only 16 queued records, so their server captures lost records during chunk bursts). | Use a faster disk or record fewer players at once. |
 | `.scpr.txt` says `limit_reached=true` | The recording hit its size limit. | Raise `packet-recording-limit-mb`, or record shorter sessions. |
 
 ## 4. Packet recordings

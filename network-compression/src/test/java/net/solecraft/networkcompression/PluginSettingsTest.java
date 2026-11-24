@@ -15,11 +15,15 @@ class PluginSettingsTest {
         return YamlConfiguration.loadConfiguration(new InputStreamReader(resource, StandardCharsets.UTF_8));
     }
 
-    @Test void bundledConfigIsVersionTwoWithProductionDefaults() {
+    @Test void bundledConfigIsCurrentVersionWithProductionDefaults() {
         YamlConfiguration config = bundledDefaults();
         assertFalse(PluginSettings.isLegacy(config));
+        assertEquals(PluginSettings.CONFIG_VERSION, PluginSettings.storedVersion(config));
         PluginSettings settings = PluginSettings.read(config);
         assertTrue(settings.transportEnabled());
+        assertEquals(PluginSettings.RECOMMENDED_BATCH_WAIT_MS, settings.batchWaitMillis());
+        assertTrue(settings.inlineFrames());
+        assertEquals(settings, PluginSettings.read(new YamlConfiguration()), "code defaults match the bundled file");
         assertTrue(settings.consoleEnabled());
         assertEquals(10, settings.consoleIntervalSeconds());
         assertFalse(settings.debugFileLogging(), "debug files stay off in production");
@@ -36,12 +40,36 @@ class PluginSettingsTest {
         config.set("debug.summary-interval-seconds", 0);
         config.set("debug.packet-recording-limit-mb", 999_999);
         PluginSettings settings = PluginSettings.read(config);
-        assertEquals(50, settings.batchWaitMillis());
+        assertEquals(250, settings.batchWaitMillis());
         assertEquals(1000, settings.initialTerrainWaitMillis());
         assertEquals(0, settings.consoleIntervalSeconds());
         assertEquals(0, settings.consoleQuietBelowBytesPerSecond());
         assertEquals(1, settings.debugSummarySeconds());
         assertEquals(4096L * 1_000_000L, settings.packetRecordingLimitBytes());
+    }
+
+    @Test void versionTwoFileKeepsEveryValueAndGainsNewKeys() {
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 2);
+        stored.set("transport.batch-wait-ms", 20);
+        stored.set("transport.field-codec", false);
+        stored.set("console.interval-seconds", 30);
+        stored.set("debug.packet-recording", true);
+        stored.set("obsolete.setting", 1);
+        assertEquals(2, PluginSettings.storedVersion(stored));
+        YamlConfiguration target = bundledDefaults();
+        List<String> notes = PluginSettings.migrate(stored, target);
+        PluginSettings settings = PluginSettings.read(target);
+        assertEquals(20, settings.batchWaitMillis(), "an explicit value is never replaced by the new default");
+        assertFalse(settings.fieldCodec());
+        assertEquals(30, settings.consoleIntervalSeconds());
+        assertTrue(settings.packetRecording());
+        assertTrue(settings.inlineFrames(), "new keys arrive with their defaults");
+        assertEquals(PluginSettings.CONFIG_VERSION, target.getInt("config-version"));
+        assertFalse(target.contains("obsolete.setting"));
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.batch-wait-ms is 20;")), notes.toString());
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.inline-frames = true")), notes.toString());
+        assertTrue(notes.contains("obsolete.setting is no longer used and was removed"), notes.toString());
     }
 
     @Test void legacyConfigChoicesMoveToTheirNewKeys() {

@@ -22,7 +22,7 @@ On Linux replace `.\gradlew.bat` with `bash gradlew`. Patching and compilation m
 be separate invocations. This module compiles against the checkout's mapped server
 classes, so its build also compiles Paper. It does not require the old NEB core patches.
 
-Install `build/libs/solecraft-network-compression-1.1.0.jar` into your stopped server's
+Install `build/libs/solecraft-network-compression-1.2.0.jar` into your stopped server's
 `plugins` folder, then restart. It is the only file needed: zstd-jni 1.5.7-6 and its
 natives are bundled in the JAR (unrelocated, because its JNI symbols are bound to
 `com.github.luben.zstd`), so nothing is downloaded at startup. No Paper/API classes are
@@ -37,8 +37,9 @@ at startup if present (this plugin installs its own traffic counter); remove its
 ## Configuration and commands
 
 The only settings file is `plugins/SolecraftNetworkCompression/config.yml`
-(`config-version: 2`, sections `transport`, `console`, `debug`). A 1.0.x file is migrated
-on first start and kept as `config.v1.yml.bak`. Every key is documented in the
+(`config-version: 3`, sections `transport`, `console`, `debug`). An older file is rewritten
+in the current layout on first start with every value kept, and stays next to it as
+`config.v1.yml.bak` (1.0.x) or `config.v2.yml.bak` (1.1.x). Every key is documented in the
 [usage guide](../docs/NETWORK_COMPRESSION_GUIDE.md#server-configuration). Restart after
 changes; transport settings apply to new connections only, and an active stateful stream
 is never switched midstream.
@@ -63,6 +64,52 @@ OP by default): `status`, `stats [player]`, `watch`.
 Measurement scope: framed game bytes after join; TCP/IP headers, pre-join login/configuration
 and resource-pack HTTP traffic are excluded. Aggregate-body and avoided-chunk counters are NEB
 internals, not total wire bandwidth.
+
+## Inline frames and batch windows (1.2.0)
+
+Every ordinary frame costs a TCP packet and about 40 bytes of IPv4+TCP headers. In the 11.23.01
+capture half of all server-to-client frames bypassed the aggregates: entity-spawn bundles (both
+delimiters and every member), one `neb:chunk_hash` frame per cache reference and every keep-alive.
+
+Clients from solecraft.10 advertise `neb:inline_frames_v1` during configuration. For them (and
+`transport.inline-frames: true`) the server puts those frames inside the aggregate stream:
+
+- A vanilla bundle travels completely inside aggregates or completely ordinary; the opening
+  delimiter decides, so negotiation can never split a bundle. The client expands aggregates before
+  vanilla's `PacketBundler`, which therefore still sees the original delimiter/member sequence.
+  Chunks inside a bundle stay complete snapshots (reason `bundle_passthrough`).
+- Cache references use the same 16-byte `neb:chunk_hash` body as namespace-2 index entries and
+  reach the client's ordinary payload receiver in order.
+- Keep-alives join the batch. Chat, teleports, respawn and chunk-batch markers stay barriers.
+
+The protocol number and the aggregate format are unchanged; older clients keep the 1.1.0 frames.
+`transport.batch-wait-ms` now accepts 1-250 ms (template default 100). The client's
+`transport.uploadBatchMs` (default 200) lets movement, tick-end, keep-alive, input, swing and
+hotbar packets wait; any other packet flushes the batch at once, so actions never wait and the
+server always sees the latest position before an interaction. Vanilla's movement check tolerates
+up to five move packets per server tick, which a 200 ms window stays within.
+
+Offline replay of the 11.23.01 client capture (play time only, full chunks removed) estimates the
+no-new-terrain traffic at 1,549 B/s now, 1,412 B/s with inline frames, 1,147 B/s with inline
+frames plus 200 ms windows, and 968 B/s after also removing bats and RoseStacker tags for mobs the
+player cannot see (from about 2.8 to 1.2 KB/s including TCP/IP headers).
+
+1.2.0 also runs periodic console lines on a wall-clock timer (Bukkit timers count server ticks
+and stretched to 24 s on the lagging test server), logs packet recordings through the plugin
+logger, and bounds the recording queue by 16 MiB instead of 16 records (the 1.1.0 server
+captures dropped 3,022 and 441 records during chunk bursts).
+
+### Smaller terrain-cache manifest (1.2.0 / solecraft.10)
+
+At join the client uploads `neb:chunk_cache_manifest`, a Bloom filter of the chunks it has cached.
+Up to solecraft.9 that filter always had room for 16,384 entries: 19,638 bytes (about 6.7 KB after
+vanilla's zlib) on every join, whatever the cache size. solecraft.10 sizes it to the cached hashes
+plus 512 (minimum 512, maximum 20,000 entries at 1% false positives), so the 956-entry cache from the
+11.23.02 test costs about 1.8 KB. A 1.2.0 server keeps the hashes announced during the session
+(`neb:chunk_cache_update`) in an exact set beside the filter instead of adding them to it, so the
+smaller filter does not fill up in long sessions; a refreshed manifest replaces that set. Both sides
+stay compatible: 1.1.0 servers accept the smaller filter and add session hashes to it (the 512
+headroom covers that), and solecraft.9 clients keep sending the 16,384-entry filter.
 
 The sections below record the protocol history of earlier versions. Their event names now
 appear in the debug files rather than in `logs/latest.log`.

@@ -101,7 +101,8 @@ public final class TrafficFormat {
         TransportView transport = metrics.transport();
         lines.add(metrics.playerName() + " - " + transport(transport)
             + (transport.state() == TransportView.State.ACTIVE
-                ? " (compact headers " + transport.compactHeaders() + ", field codec " + transport.fieldCodec() + ")" : ""));
+                ? " (compact headers " + transport.compactHeaders() + ", field codec " + transport.fieldCodec()
+                    + ", inline frames " + transport.inlineFrames() + ")" : ""));
         lines.add("  session  " + duration(now.sessionSeconds()) + " since " + clock(metrics.startedMillis()));
         lines.add("  now      1s " + rate(now.lastSecondTx() + now.lastSecondRx()) + " | 10s "
             + rate(now.recentTxBytesPerSecond() + now.recentRxBytesPerSecond()) + " "

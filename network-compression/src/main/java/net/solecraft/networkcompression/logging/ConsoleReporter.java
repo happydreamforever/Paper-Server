@@ -7,6 +7,10 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.Executors;
+import java.util.concurrent.ScheduledExecutorService;
+import java.util.concurrent.TimeUnit;
+import java.util.logging.Level;
 import net.kyori.adventure.text.Component;
 import net.solecraft.networkcompression.metrics.ConnectionMetrics;
 import net.solecraft.networkcompression.metrics.TrafficMeter;
@@ -18,6 +22,8 @@ import org.bukkit.scheduler.BukkitTask;
 /**
  * Live traffic on the server console: one line per player every {@code console.interval-seconds},
  * plus the one-second {@code /networkcompression watch} feed (console log or a player's action bar).
+ * Periodic lines run on their own wall-clock timer: Bukkit timers count server ticks, so a lagging
+ * server would stretch a 10 s interval to 20 s or more.
  */
 public final class ConsoleReporter implements AutoCloseable {
     private final Plugin plugin;
@@ -27,7 +33,8 @@ public final class ConsoleReporter implements AutoCloseable {
     private final Map<ConnectionMetrics, TrafficMeter.Snapshot> previous = new ConcurrentHashMap<>();
     private final Set<UUID> playerWatchers = ConcurrentHashMap.newKeySet();
     private volatile boolean consoleWatching;
-    private BukkitTask periodicTask, watchTask;
+    private ScheduledExecutorService periodicTimer;
+    private BukkitTask watchTask;
 
     public ConsoleReporter(Plugin plugin, NetworkLoggingService traffic, int intervalSeconds, long quietBelowBytesPerSecond) {
         this.plugin = plugin;
@@ -39,10 +46,20 @@ public final class ConsoleReporter implements AutoCloseable {
     /** {@code periodic} false keeps only the on-demand watch feed. */
     public void start(boolean periodic) {
         if (periodic && intervalSeconds > 0) {
-            long ticks = intervalSeconds * 20L;
-            periodicTask = plugin.getServer().getScheduler().runTaskTimerAsynchronously(plugin, this::report, ticks, ticks);
+            periodicTimer = Executors.newSingleThreadScheduledExecutor(task -> {
+                Thread thread = new Thread(task, "solecraft-network-console");
+                thread.setDaemon(true);
+                return thread;
+            });
+            periodicTimer.scheduleAtFixedRate(this::reportSafely, intervalSeconds, intervalSeconds, TimeUnit.SECONDS);
         }
         watchTask = plugin.getServer().getScheduler().runTaskTimer(plugin, this::watchTick, 20L, 20L);
+    }
+
+    /** A failed report must not cancel the fixed-rate schedule. */
+    private void reportSafely() {
+        try { report(); }
+        catch (RuntimeException failure) { plugin.getLogger().log(Level.WARNING, "Traffic report failed", failure); }
     }
 
     void report() {
@@ -91,7 +108,7 @@ public final class ConsoleReporter implements AutoCloseable {
     }
 
     @Override public void close() {
-        if (periodicTask != null) periodicTask.cancel();
+        if (periodicTimer != null) periodicTimer.shutdownNow();
         if (watchTask != null) watchTask.cancel();
         playerWatchers.clear();
         consoleWatching = false;

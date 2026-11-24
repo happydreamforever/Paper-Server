@@ -47,7 +47,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
     private boolean transportEnabled;
 
     @Override public void onEnable() {
-        migrateLegacyConfig();
+        migrateConfig();
         saveDefaultConfig();
         reloadConfig();
         settings = PluginSettings.read(getConfig());
@@ -58,7 +58,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         options = new NebPaperConnection.Options(settings.debugFileLogging(), settings.debugChunkDetails(),
             settings.debugSummarySeconds(), settings.batchWaitMillis(), settings.initialTerrainWaitMillis(),
             debugLog, console, new PacketRecording.Settings(settings.packetRecording(),
-                getDataFolder().toPath().resolve("debug").resolve("packet-recordings"), settings.packetRecordingLimitBytes()));
+                getDataFolder().toPath().resolve("debug").resolve("packet-recordings"), settings.packetRecordingLimitBytes(),
+                getLogger()));
         transportEnabled = settings.transportEnabled() && !Boolean.getBoolean("solecraft.neb.disabled");
         if (!getServer().getMinecraftVersion().equals("1.21.11")) {
             getLogger().severe("NEB transport requires Paper 1.21.11; transport is disabled.");
@@ -89,6 +90,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
         if (transportEnabled) getServer().getOnlinePlayers().forEach(this::attach);
         getLogger().info("NEB transport=" + transportEnabled + " (Zstd 1.5.7-6 bundled, protocols 1/2/3; vanilla clients use normal packets)"
+            + "; batch=" + settings.batchWaitMillis() + "ms; inline-frames=" + (settings.inlineFrames() ? "on" : "off")
             + "; console=" + (settings.consoleEnabled() ? "every " + settings.consoleIntervalSeconds() + "s" : "off")
             + "; debug-log=" + (settings.debugFileLogging() ? "plugins/" + getName() + "/debug" : "off")
             + "; packet-recording=" + (settings.packetRecording() ? "ON" : "off"));
@@ -97,13 +99,17 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
     }
 
-    /** Rewrites a 1.0.x config.yml in the version-2 layout, keeping the old file as a backup. */
-    private void migrateLegacyConfig() {
+    /**
+     * Rewrites an older config.yml in the current layout (new keys, current comments) while keeping
+     * every value the user set; the old file stays next to it as {@code config.v<N>.yml.bak}.
+     */
+    private void migrateConfig() {
         File file = new File(getDataFolder(), "config.yml");
         if (!file.isFile()) return;
         YamlConfiguration stored = YamlConfiguration.loadConfiguration(file);
-        if (!PluginSettings.isLegacy(stored)) return;
-        File backup = new File(getDataFolder(), "config.v1.yml.bak");
+        int version = PluginSettings.storedVersion(stored);
+        if (version >= PluginSettings.CONFIG_VERSION) return;
+        File backup = new File(getDataFolder(), "config.v" + version + ".yml.bak");
         try {
             Files.copy(file.toPath(), backup.toPath(), StandardCopyOption.REPLACE_EXISTING);
         } catch (IOException failure) {
@@ -112,9 +118,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
         saveResource("config.yml", true);
         reloadConfig();
-        List<String> notes = PluginSettings.migrateLegacy(stored, getConfig());
+        List<String> notes = PluginSettings.migrate(stored, getConfig());
         saveConfig();
-        getLogger().warning("Migrated config.yml to version " + PluginSettings.CONFIG_VERSION + " (old file: " + backup.getName() + ").");
+        getLogger().warning("Updated config.yml from version " + version + " to " + PluginSettings.CONFIG_VERSION
+            + "; your settings were kept (old file: " + backup.getName() + ").");
         notes.forEach(note -> getLogger().warning("  " + note));
     }
 
@@ -133,7 +140,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             && player.getListeningPluginChannels().contains(NebPaperConnection.COMPACT_CAPABILITY);
         boolean fieldCapable = compactCapable && settings.fieldCodec()
             && player.getListeningPluginChannels().contains(NebPaperConnection.FIELD_CAPABILITY);
-        NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable, fieldCapable);
+        boolean inlineCapable = settings.inlineFrames()
+            && player.getListeningPluginChannels().contains(NebPaperConnection.INLINE_CAPABILITY);
+        NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
+            fieldCapable, inlineCapable);
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 

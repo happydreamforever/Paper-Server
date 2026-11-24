@@ -1,4 +1,6 @@
-version = "1.1.0"
+import org.gradle.kotlin.dsl.support.serviceOf
+
+version = "1.2.0"
 
 val mockitoAgent = configurations.create("mockitoAgent")
 // Runtime libraries packed into the plugin JAR, so a server needs exactly one file and
@@ -28,12 +30,16 @@ tasks.jar {
     manifest.attributes("paperweight-mappings-namespace" to "mojang")
     // zstd-jni keeps its own package: its JNI symbols are bound to com.github.luben.zstd,
     // so it cannot be relocated. Natives for every platform zstd-jni supports are kept.
-    from(bundled.elements.map { jars -> jars.map { zipTree(it) } }) {
+    // Local values only: lambdas that call script members (zipTree, project) cannot be stored
+    // in Gradle's configuration cache, which this build enables in gradle.properties.
+    val archives = project.serviceOf<ArchiveOperations>()
+    from(bundled.elements.map { jars -> jars.map { archives.zipTree(it.asFile) } }) {
         exclude("META-INF/MANIFEST.MF", "META-INF/*.SF", "META-INF/*.DSA", "META-INF/*.RSA", "module-info.class")
     }
     duplicatesStrategy = DuplicatesStrategy.EXCLUDE
 }
 tasks.processResources {
-    inputs.property("version", project.version)
-    filesMatching("plugin.yml") { expand("version" to project.version) }
+    val pluginVersion = project.version.toString()
+    inputs.property("version", pluginVersion)
+    filesMatching("plugin.yml") { expand("version" to pluginVersion) }
 }

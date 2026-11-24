@@ -108,7 +108,7 @@ public final class DebugLog implements AutoCloseable {
             } catch (IOException | InterruptedException failure) {
                 closed = true;
                 queue.clear();
-                System.err.println("[SolecraftNetworkCompression] debug log stopped: " + failure);
+                java.util.logging.Logger.getLogger("SolecraftNetworkCompression").warning("Debug log stopped: " + failure);
             } finally {
                 if (out != null) {
                     try { out.close(); } catch (IOException ignored) { /* Best effort on shutdown. */ }

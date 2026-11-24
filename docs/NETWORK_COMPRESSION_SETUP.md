@@ -2,7 +2,7 @@
 
 Use `feature/network-bandwidth-optimization` in both repositories. Each side installs **one file**:
 
-- server: `solecraft-network-compression-1.1.0.jar` in `plugins/` (Zstd natives bundled; nothing is downloaded at startup);
+- server: `solecraft-network-compression-1.2.0.jar` in `plugins/` (Zstd natives bundled; nothing is downloaded at startup);
 - client: `amethyst-neb.jar`, packaged into the APK and installed by the launcher (Fabric API modules, Zstd and LevelDB nested).
 
 Each side has **one configuration file**: `plugins/SolecraftNetworkCompression/config.yml` on the
@@ -22,6 +22,7 @@ unrelated gameplay plugins remain separate.
 
 | Server plugin / client mod | Change | Notes |
 |---|---|---|
+| 1.2.0 / solecraft.10 | Fewer network packets: inline frames (bundles, cache references, keep-alives inside batches), 100 ms server window, 200 ms client upload window for movement; config version 3; wall-clock console timer; recorders no longer drop records in chunk bursts | [guide](NETWORK_COMPRESSION_GUIDE.md#lowering-bandwidth-further) |
 | 1.1.0 / solecraft.9 | One jar per side, one config file per side, live console traffic with peaks, optional debug files | this guide |
 | 1.0.6 / solecraft.8 | Protocol 3 lossless field frames | [module README](../network-compression/README.md#lossless-field-frames-106--protocol-3) |
 | 1.0.5 / solecraft.7 | Compact aggregate headers | [COMPACT_NETWORK_HEADERS.md](COMPACT_NETWORK_HEADERS.md) |

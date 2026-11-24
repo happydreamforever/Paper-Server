@@ -526,6 +526,143 @@ class NebPipelineTest {
         ByteBuf closing = channel.readOutbound(); assertNotNull(closing); closing.release();
         assertNull(channel.readOutbound());
     }
+    private void installInline() {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false, true);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+    }
+    private record Entry(String type, byte[] body) {}
+    /** Decodes one aggregate; {@code client} keeps the stateful Zstd stream across calls. */
+    private List<Entry> entries(NebCompression client, Payload aggregate) throws Exception {
+        var data = new FriendlyByteBuf(Unpooled.wrappedBuffer(aggregate.data()));
+        try {
+            boolean compressed = data.readBoolean(); int length = compressed ? data.readVarInt() : data.readableBytes();
+            byte[] body = new byte[data.readableBytes()]; data.readBytes(body);
+            if (compressed) body = client.decompress(body, length);
+            var raw = new FriendlyByteBuf(Unpooled.wrappedBuffer(body)); var index = new NebIndex();
+            List<Entry> entries = new ArrayList<>();
+            try {
+                while (raw.isReadable()) {
+                    String type = index.read(raw); byte[] member = new byte[raw.readVarInt()]; raw.readBytes(member);
+                    entries.add(new Entry(type, member));
+                }
+            } finally { raw.release(); }
+            return entries;
+        } finally { data.release(); }
+    }
+    private Payload flushBatch() {
+        channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
+        return readOutbound();
+    }
+    @Test void inlineClientGetsWholeVanillaBundleInsideTheAggregateStream() throws Exception {
+        installInline(); enable();
+        var protocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY));
+        channel.pipeline().addAfter("encoder", "unbundler", new PacketBundleUnpacker(protocol.bundlerInfo()));
+        channel.writeOutbound(new ClientboundSetTimePacket(10, 20, false));
+        channel.writeOutbound(new ClientboundBundlePacket(List.of(new ClientboundSetTimePacket(30, 40, false),
+            new ClientboundKeepAlivePacket(123))));
+        assertNull(channel.readOutbound(), "bundle and keep-alive wait for the batch instead of separate frames");
+        Payload aggregate = flushBatch();
+        assertEquals(NebPaperConnection.AGGREGATE, aggregate.type());
+        assertNull(channel.readOutbound());
+        try (var client = new NebCompression()) {
+            assertEquals(List.of("minecraft:set_time", "minecraft:bundle_delimiter", "minecraft:set_time",
+                "minecraft:keep_alive", "minecraft:bundle_delimiter"), entries(client, aggregate).stream().map(Entry::type).toList());
+        }
+        assertEquals(3, metric("inlineFramesSent"));
+        assertTrue(ConnectionMetrics.get(channel).transport().inlineFrames());
+    }
+    @Test void inlineClientGetsCacheReferencesInsideTheAggregateStream() throws Exception {
+        installInline(); enable();
+        byte[] snapshot = {0, 4, 5, 6, 7, 8}; long hash = NebPaperConnection.snapshotHash(snapshot);
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(hash); });
+        var promise = channel.newPromise();
+        channel.pipeline().write(encodedChunk(3, -4, snapshot), promise); channel.flush();
+        assertNull(channel.readOutbound(), "the reference waits for the batch instead of its own frame");
+        assertFalse(promise.isDone());
+        Payload aggregate = flushBatch();
+        assertEquals(NebPaperConnection.AGGREGATE, aggregate.type());
+        try (var client = new NebCompression()) {
+            List<Entry> entries = entries(client, aggregate);
+            assertEquals(1, entries.size()); assertEquals("neb:chunk_hash", entries.getFirst().type());
+            var body = java.nio.ByteBuffer.wrap(entries.getFirst().body());
+            assertEquals(3, body.getInt()); assertEquals(-4, body.getInt()); assertEquals(hash, body.getLong());
+            assertFalse(body.hasRemaining());
+        }
+        assertTrue(promise.isSuccess());
+        assertEquals(1, metric("hits"));
+    }
+    private void manifest(long... hashes) throws Exception {
+        // Sized like a solecraft.10 manifest: the cached hashes plus a little headroom, not 16,384.
+        var bloom = com.google.common.hash.BloomFilter.create(com.google.common.hash.Funnels.longFunnel(), 512, .01);
+        for (long hash : hashes) bloom.put(hash);
+        var bytes = new java.io.ByteArrayOutputStream(); bloom.writeTo(bytes);
+        receive("neb:chunk_cache_manifest", out -> { out.writeVarInt(bytes.size()); out.writeBytes(bytes.toByteArray()); });
+    }
+    @Test void sessionCacheUpdatesAreTrackedExactlyBesideASmallManifest() throws Exception {
+        installInline(); enable();
+        byte[] joined = {0, 1, 1}, later = {0, 2, 2};
+        manifest(NebPaperConnection.snapshotHash(joined));
+        channel.writeOutbound(encodedChunk(0, 0, joined));
+        channel.writeOutbound(encodedChunk(1, 0, later));
+        assertEquals(1, metric("hits")); assertEquals(1, metric("full"));
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(NebPaperConnection.snapshotHash(later)); });
+        channel.writeOutbound(encodedChunk(2, 0, later));
+        assertEquals(2, metric("hits"), "a hash cached this session is referenced without growing the filter");
+        manifest(NebPaperConnection.snapshotHash(joined));
+        channel.writeOutbound(encodedChunk(3, 0, later));
+        assertEquals(2, metric("full"), "a refreshed manifest replaces the session list (the client may have evicted it)");
+        flushBatch(); channel.releaseOutbound();
+    }
+    @Test void inlineKeepAliveJoinsTheBatchButChunkBatchesStillFlushIt() throws Exception {
+        installInline(); enable();
+        channel.writeOutbound(new ClientboundSetTimePacket(123, 456, false));
+        channel.writeOutbound(new ClientboundKeepAlivePacket(987));
+        assertNull(channel.readOutbound());
+        channel.writeOutbound(ClientboundChunkBatchStartPacket.INSTANCE);
+        Payload aggregate = readOutbound();
+        assertEquals(NebPaperConnection.AGGREGATE, aggregate.type());
+        try (var client = new NebCompression()) {
+            assertEquals(List.of("minecraft:set_time", "minecraft:keep_alive"), entries(client, aggregate).stream().map(Entry::type).toList());
+        }
+        assertInstanceOf(ClientboundChunkBatchStartPacket.class, readVanilla(), "chunk batch markers keep their own frame for pacing");
+        assertNull(channel.readOutbound());
+    }
+    @Test void chunkInsideInlineBundleStaysCompleteAndUnreferenced() throws Exception {
+        installInline(); enable();
+        byte[] snapshot = {0, 1, 2, 3};
+        receive("neb:chunk_cache_update", out -> { out.writeVarInt(1); out.writeLong(NebPaperConnection.snapshotHash(snapshot)); });
+        List<Packet<?>> delimiters = bundleDelimiters();
+        channel.writeOutbound(delimiters.getFirst());
+        channel.writeOutbound(encodedChunk(2, 3, snapshot));
+        channel.writeOutbound(delimiters.getLast());
+        assertNull(channel.readOutbound());
+        Payload aggregate = flushBatch();
+        try (var client = new NebCompression()) {
+            List<Entry> entries = entries(client, aggregate);
+            assertEquals(List.of("minecraft:bundle_delimiter", "minecraft:level_chunk_with_light", "minecraft:bundle_delimiter"),
+                entries.stream().map(Entry::type).toList());
+            assertArrayEquals(new byte[]{0, 0, 0, 2, 0, 0, 0, 3, 0, 1, 2, 3}, entries.get(1).body());
+        }
+        assertEquals(0, metric("hits"));
+        assertEquals(1, handler.chunkDiagnostics().getAsJsonObject("chunk_full_reasons").get("bundle_passthrough").getAsInt());
+    }
+    @Test void bundleOpenedBeforeActivationStaysOrdinaryForInlineClients() throws Exception {
+        installInline();
+        Payload hello = readOutbound();
+        List<Packet<?>> delimiters = bundleDelimiters();
+        channel.writeOutbound(delimiters.getFirst());
+        ByteBuf opening = channel.readOutbound(); assertNotNull(opening); opening.release();
+        enable(hello);
+        channel.writeOutbound(new ClientboundSetTimePacket(1, 2, false));
+        ByteBuf member = channel.readOutbound(); assertNotNull(member, "members follow their ordinary delimiter");
+        try { assertNotEquals(customId, VarInt.read(member)); } finally { member.release(); }
+        channel.writeOutbound(delimiters.getLast());
+        ByteBuf closing = channel.readOutbound(); assertNotNull(closing); closing.release();
+        assertEquals(0, metric("inlineFramesSent"));
+    }
     @Test void inboundAggregateRestoresVanillaTickPacket() {
         enable(); FriendlyByteBuf raw = new FriendlyByteBuf(Unpooled.buffer());
         byte[] body;
