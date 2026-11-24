@@ -116,6 +116,8 @@ appear in the debug files rather than in `logs/latest.log`.
 
 ## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
 
+> **1.4.0 / solecraft.14:** format 3 range-codes the light arrays (sky and block) with the nibbles around each cell and whether the block is air as context, using statistics shipped in the prior. On the recorded corpus the light of a chunk drops from about 720 B (deflated) to about 180 B, and a whole fresh chunk from about 3.1 KB to about 2.6 KB in the offline benchmark (half the corpus trained, half tested). Biomes were left alone: they cost about 30 B per chunk.
+
 > **1.3.1 / solecraft.12:** freshly generated chunks keep their section palettes in insertion order and with unused entries; 1.3.0 only handled the first-appearance order of reloaded chunks, so on a new map nearly every section fell back to raw (94% of raw). Format 2 codes the palette layout explicitly, and the prior is retrained on fresh-generation chunks.
 
 New terrain a client has not cached is sent as a `neb:chunk_v2` frame instead of a vanilla chunk packet. The

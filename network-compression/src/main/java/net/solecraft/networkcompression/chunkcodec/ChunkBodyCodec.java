@@ -19,7 +19,7 @@ import java.util.Map;
  * fall back to the ordinary packet when that returns {@code null}.
  */
 public final class ChunkBodyCodec {
-    public static final int FORMAT = 2;
+    public static final int FORMAT = 3;
     static final int CELLS = 4096;
     private static final long SCALE = 1L << 30;
     private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
@@ -62,6 +62,8 @@ public final class ChunkBodyCodec {
             int from = p; p += n; return from;
         }
         short int16() { int hi = u8(); return (short) ((hi << 8) | u8()); }
+        int int32(int at) { return ((b[at] & 0xFF) << 24) | ((b[at + 1] & 0xFF) << 16) | ((b[at + 2] & 0xFF) << 8) | (b[at + 3] & 0xFF); }
+        int u16(int at) { return ((b[at] & 0xFF) << 8) | (b[at + 1] & 0xFF); }
         long int64(int at) {
             long v = 0;
             for (int i = 0; i < 8; i++) v = (v << 8) | (b[at + i] & 0xFFL);
@@ -520,8 +522,21 @@ public final class ChunkBodyCodec {
             }
             advance(state, mode, mode == MODE_RAW && s.cells == null ? null : s.cells);
         }
-        raw.varint(parsed.end - parsed.tailStart);
-        raw.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
+        LightModel.Tail tail = LightModel.parse(body, parsed.tailStart, parsed.end);
+        if (tail == null) {
+            raw.u8(0);
+            raw.varint(parsed.end - parsed.tailStart);
+            raw.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
+        } else {
+            raw.u8(1);
+            raw.varint(tail.beEnd - tail.beStart);
+            raw.bytes(body, tail.beStart, tail.beEnd - tail.beStart);
+            raw.varint(tail.masksEnd - tail.beEnd);
+            raw.bytes(body, tail.beEnd, tail.masksEnd - tail.beEnd);
+            List<int[]> cellsBySection = new ArrayList<>();
+            for (Sec s : parsed.sections) cellsBySection.add(s.cells);
+            encodeLight(coder, body, tail, cellsBySection);
+        }
         byte[] rangeBytes = coder.finish();
         Out out = new Out();
         out.varint(raw.len);
@@ -755,8 +770,20 @@ public final class ChunkBodyCodec {
             advance(state, mode, cells);
             decodedCells.add(cells);
         }
-        int tailLength = raw.varint();
-        int tailFrom = raw.skip(tailLength);
+        int lightMode = raw.u8();
+        Out tailOut = new Out();
+        if (lightMode == 0) {
+            int tailLength = raw.varint();
+            int tailFrom = raw.skip(tailLength);
+            tailOut.bytes(encoded, tailFrom, tailLength);
+        } else if (lightMode == 1) {
+            int beLength = raw.varint();
+            tailOut.bytes(encoded, raw.skip(beLength), beLength);
+            int masksLength = raw.varint();
+            int masksFrom = raw.skip(masksLength);
+            tailOut.bytes(encoded, masksFrom, masksLength);
+            decodeLight(coder, encoded, masksFrom, masksLength, decodedCells, tailOut);
+        } else throw new IllegalArgumentException("light mode");
         if (raw.p != raw.end) throw new IllegalArgumentException("trailing data");
         Out body = new Out();
         if (recomputed) {
@@ -771,8 +798,53 @@ public final class ChunkBodyCodec {
         } else body.bytes(encoded, hmFrom, hmLength);
         body.varint(sections.len);
         body.bytes(sections.buf, 0, sections.len);
-        body.bytes(encoded, tailFrom, tailLength);
+        body.bytes(tailOut.buf, 0, tailOut.len);
         return body.toArray();
+    }
+
+    // ---- light ------------------------------------------------------------------------------
+
+    private int[] lightAir(List<int[]> cellsBySection, int bit, Map<Integer, int[]> cache) {
+        int index = bit - 1;
+        int[] cells = index >= 0 && index < cellsBySection.size() ? cellsBySection.get(index) : null;
+        if (cells == null) return LightModel.unknownAir();
+        return cache.computeIfAbsent(index, k -> LightModel.airMap(cells, info));
+    }
+
+    private void encodeLight(RangeEncoder coder, byte[] body, LightModel.Tail tail, List<int[]> cellsBySection) {
+        Map<Integer, int[]> cache = new HashMap<>();
+        int array = 0;
+        for (int kind = 0; kind < LightModel.KINDS; kind++) {
+            long mask = kind == 0 ? tail.skyMask : tail.blockMask;
+            for (int bit = 0; bit < 64; bit++) {
+                if ((mask >>> bit & 1) == 0) continue;
+                int[] n = LightModel.unpack(body, tail.arrayStart[array++]);
+                LightModel.encode(prior, coder, kind, n, lightAir(cellsBySection, bit, cache));
+            }
+        }
+    }
+
+    private void decodeLight(RangeDecoder coder, byte[] encoded, int masksFrom, int masksLength,
+                             List<int[]> cellsBySection, Out out) {
+        Reader r = new Reader(encoded, masksFrom, masksFrom + masksLength);
+        long[] masks = new long[4];
+        for (int m = 0; m < 4; m++) {
+            int longs = r.varint();
+            if (longs < 0 || longs > 1) throw new IllegalArgumentException("light masks");
+            for (int i = 0; i < longs; i++) masks[m] = r.int64(r.skip(8));
+        }
+        if (r.p != r.end) throw new IllegalArgumentException("light masks");
+        Map<Integer, int[]> cache = new HashMap<>();
+        for (int kind = 0; kind < LightModel.KINDS; kind++) {
+            long mask = masks[kind];
+            out.varint(Long.bitCount(mask));
+            for (int bit = 0; bit < 64; bit++) {
+                if ((mask >>> bit & 1) == 0) continue;
+                int[] n = LightModel.decode(prior, coder, kind, lightAir(cellsBySection, bit, cache));
+                out.varint(LightModel.ARRAY_BYTES);
+                LightModel.pack(n, out);
+            }
+        }
     }
 
     private static void skipBiomes(Reader raw) {

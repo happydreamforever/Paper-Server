@@ -12,7 +12,7 @@ import java.util.zip.GZIPOutputStream;
  * lost or reordered chunk can never desynchronise the two sides.
  */
 public final class Prior {
-    static final int MAGIC = 0x4E435032; // "NCP2"
+    static final int MAGIC = 0x4E435033; // "NCP3"
     static final int PRESENCE_IDS = 512;
     static final int UNIFORM_CONTEXTS = 9;
     static final int ESCAPE = -1;
@@ -47,10 +47,15 @@ public final class Prior {
     final Ctx[] uniformDistribution;
     /** modeFreq[previousMode][mode] out of 65536; modes: 0 uniform, 1 modelled, 2 raw, previous 3 = none. */
     final int[][] modeFreq;
+    /** Light nibble statistics keyed by {@link LightModel#fullKey} and {@link LightModel#reducedKey}. */
+    final Map<Long, Ctx> light;
+    private final java.util.concurrent.ConcurrentHashMap<Long, int[]> lightCache = new java.util.concurrent.ConcurrentHashMap<>();
+    private static final int[] FLAT_LIGHT = new int[17];
+    static { for (int i = 0; i <= 16; i++) FLAT_LIGHT[i] = i * 4096; }
     private final int[][] uniformFreq = new int[UNIFORM_CONTEXTS][];
 
     Prior(long[] c0, Map<Long, Ctx> c1, Map<Long, Ctx> c3, int[] presenceIds, int[] presenceAfterPresent,
-          int[] presenceAfterAbsent, int[] uniformContextIds, Ctx[] uniformDistribution, int[][] modeFreq) {
+          int[] presenceAfterAbsent, int[] uniformContextIds, Ctx[] uniformDistribution, int[][] modeFreq, Map<Long, Ctx> light) {
         this.c0 = c0; this.c1 = c1; this.c3 = c3;
         long sum = 0;
         for (long count : c0) sum += count;
@@ -59,6 +64,48 @@ public final class Prior {
         this.presenceAfterAbsent = presenceAfterAbsent;
         this.uniformContextIds = uniformContextIds; this.uniformDistribution = uniformDistribution;
         this.modeFreq = modeFreq;
+        this.light = light;
+    }
+
+    /** Cumulative frequencies (17 entries out of 65536) of the next light nibble in this context. */
+    int[] lightCum(int kind, int air, int above, int west, int north) {
+        long full = LightModel.fullKey(kind, air, above, west, north);
+        int[] cached = lightCache.get(full);
+        if (cached != null) return cached;
+        Ctx ctx = light.get(full);
+        if (ctx == null) {
+            long reduced = LightModel.reducedKey(kind, air, above, west);
+            cached = lightCache.get(reduced);
+            if (cached != null) return cached;
+            ctx = light.get(reduced);
+            if (ctx == null) return FLAT_LIGHT;
+            cached = lightQuantise(ctx);
+            lightCache.put(reduced, cached);
+            return cached;
+        }
+        cached = lightQuantise(ctx);
+        lightCache.put(full, cached);
+        return cached;
+    }
+
+    private static int[] lightQuantise(Ctx ctx) {
+        long[] weight = new long[16];
+        long sum = 16;
+        java.util.Arrays.fill(weight, 1);
+        for (int i = 0; i < ctx.ids.length; i++) { weight[ctx.ids[i]] += 32L * ctx.counts[i]; sum += 32L * ctx.counts[i]; }
+        long room = 65536 - 16;
+        long[] freq = new long[16];
+        long total = 0;
+        int best = 0;
+        for (int i = 0; i < 16; i++) {
+            freq[i] = 1 + weight[i] * room / sum;
+            total += freq[i];
+            if (weight[i] > weight[best]) best = i;
+        }
+        freq[best] += 65536 - total;
+        int[] cum = new int[17];
+        for (int i = 0; i < 16; i++) cum[i + 1] = cum[i] + (int) freq[i];
+        return cum;
     }
 
     int uniformContext(int previousTopId) {
@@ -102,7 +149,8 @@ public final class Prior {
             for (int i = 0; i < UNIFORM_CONTEXTS; i++) uniform[i] = readContext(in);
             int[][] modeFreq = new int[4][3];
             for (int[] row : modeFreq) for (int j = 0; j < 3; j++) row[j] = readVar(in);
-            return new Prior(c0, c1, c3, ids, afterPresent, afterAbsent, uniformContextIds, uniform, modeFreq);
+            Map<Long, Ctx> light = readContexts(in);
+            return new Prior(c0, c1, c3, ids, afterPresent, afterAbsent, uniformContextIds, uniform, modeFreq, light);
         }
     }
 
@@ -122,6 +170,7 @@ public final class Prior {
             for (int id : uniformContextIds) writeVar(out, id + 1);
             for (Ctx ctx : uniformDistribution) writeContext(out, ctx);
             for (int[] row : modeFreq) for (int value : row) writeVar(out, value);
+            writeContexts(out, light);
         }
     }
 

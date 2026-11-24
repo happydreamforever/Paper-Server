@@ -35,7 +35,7 @@ public final class ChunkCodecBench {
         if (write != null) {
             PriorBuilder all = new PriorBuilder();
             ChunkBodyCodec bootstrap = new ChunkBodyCodec(emptyPrior(), INFO);
-            for (byte[] body : chunks) all.add(bootstrap, body, minY);
+            for (byte[] body : chunks) { all.add(bootstrap, body, minY); all.addLight(bootstrap, body); }
             Prior prior = all.build();
             try (OutputStream out = Files.newOutputStream(write)) { prior.write(out); }
             System.out.println("wrote " + write + " (" + Files.size(write) + " bytes), c3 contexts " + prior.c3.size() + ", c1 " + prior.c1.size());
@@ -46,7 +46,7 @@ public final class ChunkCodecBench {
     static void evaluate(String label, List<byte[]> train, List<byte[]> test, int minY) {
         PriorBuilder builder = new PriorBuilder();
         ChunkBodyCodec bootstrap = new ChunkBodyCodec(emptyPrior(), INFO);
-        for (byte[] body : train) builder.add(bootstrap, body, minY);
+        for (byte[] body : train) { builder.add(bootstrap, body, minY); builder.addLight(bootstrap, body); }
         Prior prior = builder.build();
         ChunkBodyCodec codec = new ChunkBodyCodec(prior, INFO);
         long original = 0, rangeBytes = 0, rawBytes = 0, deflated = 0, failed = 0, nanos = 0, decodeNanos = 0, hmFollowed = 0;
@@ -83,7 +83,7 @@ public final class ChunkCodecBench {
     static Prior emptyPrior() {
         return new Prior(new long[1], new HashMap<>(), new HashMap<>(), new int[0], new int[0], new int[0],
             new int[] {-1, -2, -2, -2, -2, -2, -2, -2},
-            new Prior.Ctx[] {e(), e(), e(), e(), e(), e(), e(), e(), e()}, new int[][] {{21845, 21845, 21846}, {21845, 21845, 21846}, {21845, 21845, 21846}, {21845, 21845, 21846}});
+            new Prior.Ctx[] {e(), e(), e(), e(), e(), e(), e(), e(), e()}, new int[][] {{21845, 21845, 21846}, {21845, 21845, 21846}, {21845, 21845, 21846}, {21845, 21845, 21846}}, new HashMap<>());
     }
     private static Prior.Ctx e() { return new Prior.Ctx(new int[] {Prior.ESCAPE}, new int[] {1}); }
 }

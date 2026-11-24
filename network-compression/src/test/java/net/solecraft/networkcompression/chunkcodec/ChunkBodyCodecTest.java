@@ -57,6 +57,16 @@ class ChunkBodyCodecTest {
         return n;
     }
 
+    @Test void lightIsCodedNotCarriedVerbatim() {
+        for (byte[] body : fixtures) {
+            ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
+            assertNotNull(LightModel.parse(body, parsed.tailStart, parsed.end), "real tails follow the usual light layout");
+        }
+        long coded = 0, verbatim = 0;
+        for (byte[] body : fixtures) { coded += codec.encodeVerified(body, MIN_Y).length; verbatim += body.length; }
+        assertTrue(coded < verbatim / 8, "coded " + coded + " of " + verbatim);
+    }
+
     @Test void heightmapsAreDerivedFromTheBlocks() {
         int derived = 0;
         for (byte[] body : fixtures) {
@@ -87,7 +97,7 @@ class ChunkBodyCodecTest {
         System.out.println("capability " + name);
         assertTrue(name.startsWith(ChunkCodecSupport.CAPABILITY_PREFIX));
         assertEquals(ChunkCodecSupport.CAPABILITY_PREFIX.length() + 16, name.length());
-        assertEquals("neb:chunk_codec_v1/9b1089a3f3e4ff48", name, "the client test pins the same name");
+        assertEquals("neb:chunk_codec_v1/0d775cf3523c9eed", name, "the client test pins the same name");
         assertEquals(name, ChunkCodecSupport.load(info).capability());
     }
 

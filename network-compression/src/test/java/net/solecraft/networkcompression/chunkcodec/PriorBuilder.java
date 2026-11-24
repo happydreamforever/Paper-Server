@@ -11,6 +11,8 @@ final class PriorBuilder {
     private final long[] presentAfterPresent = new long[1 << 15], presentAfterAbsent = new long[1 << 15], belowPresent = new long[1 << 15];
     private long modelledSections;
     int minCount3 = 3;
+    private final Map<Long, int[]> light = new HashMap<>();
+    int minLight = 2;
 
     void add(ChunkBodyCodec codec, byte[] body, int minY) {
         ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
@@ -40,6 +42,29 @@ final class PriorBuilder {
                 }
             }
             codec.advance(state, mode, s.cells);
+        }
+    }
+
+    void addLight(ChunkBodyCodec codec, byte[] body) {
+        ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
+        LightModel.Tail tail = LightModel.parse(body, parsed.tailStart, parsed.end);
+        if (tail == null) return;
+        int array = 0;
+        for (int kind = 0; kind < LightModel.KINDS; kind++) {
+            long mask = kind == 0 ? tail.skyMask : tail.blockMask;
+            for (int bit = 0; bit < 64; bit++) {
+                if ((mask >>> bit & 1) == 0) continue;
+                int[] n = LightModel.unpack(body, tail.arrayStart[array++]);
+                int index = bit - 1;
+                int[] air = index >= 0 && index < parsed.sections.size() && parsed.sections.get(index).cells != null
+                    ? LightModel.airMap(parsed.sections.get(index).cells, ChunkCodecBench.INFO) : LightModel.unknownAir();
+                for (int step = 0; step < LightModel.NIBBLES; step++) {
+                    int at = LightModel.order(step);
+                    int above = LightModel.above(n, at), west = LightModel.west(n, at), north = LightModel.north(n, at);
+                    light.computeIfAbsent(LightModel.fullKey(kind, air[at], above, west, north), k -> new int[16])[n[at]]++;
+                    light.computeIfAbsent(LightModel.reducedKey(kind, air[at], above, west), k -> new int[16])[n[at]]++;
+                }
+            }
         }
     }
 
@@ -96,7 +121,19 @@ final class PriorBuilder {
             for (int m = 0; m < 3; m++) counts[m] = modeCounts[p][m] + 1;
             modeFreq[p] = Prior.quantise(counts);
         }
-        return new Prior(counts0, out1, out3, ids, afterPresent, afterAbsent, contextIds, dist, modeFreq);
+        Map<Long, Prior.Ctx> outLight = new HashMap<>();
+        light.forEach((key, counts) -> {
+            long total = 0;
+            for (int c : counts) total += c;
+            if ((key & 1) == 0 && total < minLight) return;
+            int n = 0;
+            for (int c : counts) if (c > 0) n++;
+            int[] lids = new int[n], values = new int[n];
+            int j = 0;
+            for (int sym = 0; sym < 16; sym++) if (counts[sym] > 0) { lids[j] = sym; values[j++] = counts[sym]; }
+            outLight.put(key, new Prior.Ctx(lids, values));
+        });
+        return new Prior(counts0, out1, out3, ids, afterPresent, afterAbsent, contextIds, dist, modeFreq, outLight);
     }
 
     private static boolean contains(int[] values, int v) { for (int x : values) if (x == v) return true; return false; }
