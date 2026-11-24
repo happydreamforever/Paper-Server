@@ -114,7 +114,9 @@ headroom covers that), and solecraft.9 clients keep sending the 16,384-entry fil
 The sections below record the protocol history of earlier versions. Their event names now
 appear in the debug files rather than in `logs/latest.log`.
 
-## Terrain codec (1.3.0 / solecraft.11)
+## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
+
+> **1.3.1 / solecraft.12:** freshly generated chunks keep their section palettes in insertion order and with unused entries; 1.3.0 only handled the first-appearance order of reloaded chunks, so on a new map nearly every section fell back to raw (94% of raw). Format 2 codes the palette layout explicitly, and the prior is retrained on fresh-generation chunks.
 
 New terrain a client has not cached is sent as a `neb:chunk_v2` frame instead of a vanilla chunk packet. The
 codec is lossless: the client rebuilds the exact vanilla bytes, checks their hash and hands the normal packet to

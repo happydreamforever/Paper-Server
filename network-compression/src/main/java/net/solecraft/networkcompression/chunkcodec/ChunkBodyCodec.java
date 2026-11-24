@@ -19,7 +19,7 @@ import java.util.Map;
  * fall back to the ordinary packet when that returns {@code null}.
  */
 public final class ChunkBodyCodec {
-    public static final int FORMAT = 1;
+    public static final int FORMAT = 2;
     static final int CELLS = 4096;
     private static final long SCALE = 1L << 30;
     private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
@@ -199,10 +199,28 @@ public final class ChunkBodyCodec {
 
     // ---- canonical re-serialisation ---------------------------------------------------------
 
-    /** Writes the section header count and block container the way vanilla would for these cells, or returns false. */
-    private boolean writeCanonical(Out out, int[] cells) {
+    /** Palette in first-appearance order (what a reloaded chunk has), or null when it would exceed 256 entries. */
+    static int[] firstAppearance(int[] cells) {
         int[] palette = new int[257];
-        int m = 0;
+        int m = 0, lastId = -1;
+        for (int i = 0; i < CELLS; i++) {
+            int id = cells[i];
+            if (id == lastId) continue;
+            lastId = id;
+            boolean found = false;
+            for (int k = 0; k < m; k++) if (palette[k] == id) { found = true; break; }
+            if (!found) { if (m == 256) return null; palette[m++] = id; }
+        }
+        return Arrays.copyOf(palette, m);
+    }
+
+    /**
+     * Writes the section header count and block container as vanilla would for these cells with this
+     * palette (freshly generated chunks keep insertion order and unused entries), or returns false.
+     */
+    private boolean writeWithPalette(Out out, int[] cells, int[] palette) {
+        int m = palette.length;
+        if (m < 1 || m > 256) return false;
         int[] index = new int[CELLS];
         int lastId = -1, lastIndex = -1, nonAir = 0;
         for (int i = 0; i < CELLS; i++) {
@@ -210,7 +228,7 @@ public final class ChunkBodyCodec {
             if (id != lastId) {
                 int found = -1;
                 for (int k = 0; k < m; k++) if (palette[k] == id) { found = k; break; }
-                if (found < 0) { if (m == 256) return false; palette[m] = id; found = m++; }
+                if (found < 0) return false;
                 lastId = id; lastIndex = found;
             }
             index[i] = lastIndex;
@@ -250,10 +268,9 @@ public final class ChunkBodyCodec {
         if (s.block.bits > 8) return MODE_RAW;
         Out check = new Out();
         for (int id : s.cells) if (id < 0 || id >= 32768) return MODE_RAW;
-        if (!writeCanonical(check, s.cells)) return MODE_RAW;
+        if (!writeWithPalette(check, s.cells, s.block.palette)) return MODE_RAW;
         if (check.len != s.blockEnd - s.start) return MODE_RAW;
         for (int i = 0; i < check.len; i++) if (check.buf[i] != body[s.start + i]) return MODE_RAW;
-        // A canonical single-value rewrite would have changed the container; keep those raw.
         return MODE_MODELLED;
     }
 
@@ -307,6 +324,7 @@ public final class ChunkBodyCodec {
 
     static final class State {
         int prevMode = MODE_NONE;
+        int prevOrdered = 1;
         int prevTopId = -1;
         int[] prevSet = new int[0];
         int[] below;                // top layer of the previous section; null before the first
@@ -330,6 +348,116 @@ public final class ChunkBodyCodec {
         state.prevSet = sortedDistinct(cells);
         state.below = topLayer(cells);
         state.prevTopId = topCenter(cells);
+    }
+
+    // ---- palette layout (freshly generated chunks) ------------------------------------------
+
+    private static final int[] RANK_FREQ = {26000, 12500, 6600, 3800, 2800, 2000, 1350, 950, 400, 250, 170, 100, 60, 90, 60, 3900};
+    private static final int RANK_ESCAPE = 14, RANK_UNUSED = 15;
+    private static final int[] UNUSED_COUNT_FREQ = {28000, 26000, 7000, 2000, 1000, 500, 500, 536};
+    private static final int[] UNUSED_COUNT_CUM = new int[UNUSED_COUNT_FREQ.length + 1];
+    private static final int ORDERED_AFTER_ORDERED = 60000; // probability (of 65536) that "palette in first-appearance order" repeats
+    static {
+        for (int i = 0; i < UNUSED_COUNT_FREQ.length; i++) UNUSED_COUNT_CUM[i + 1] = UNUSED_COUNT_CUM[i] + UNUSED_COUNT_FREQ[i];
+    }
+
+    private static int orderedProbability(int prevOrdered) {
+        return prevOrdered == 1 ? ORDERED_AFTER_ORDERED : 65536 - ORDERED_AFTER_ORDERED;
+    }
+
+    private void encodeOrderedFlag(RangeEncoder coder, boolean ordered, int prevOrdered) {
+        int one = orderedProbability(prevOrdered);
+        if (ordered) coder.encode(0, one, 65536); else coder.encode(one, 65536 - one, 65536);
+    }
+
+    private boolean decodeOrderedFlag(RangeDecoder coder, int prevOrdered) {
+        int one = orderedProbability(prevOrdered);
+        boolean ordered = coder.target(65536) < one;
+        if (ordered) coder.update(0, one); else coder.update(one, 65536 - one);
+        return ordered;
+    }
+
+    /** Active symbols' total and the cumulative start of {@code symbol}, with impossible symbols excluded. */
+    private static int rankTotal(int remaining, int unusedLeft) {
+        int total = 0;
+        for (int s = 0; s < RANK_FREQ.length; s++) if (rankAllowed(s, remaining, unusedLeft)) total += RANK_FREQ[s];
+        return total;
+    }
+
+    private static boolean rankAllowed(int symbol, int remaining, int unusedLeft) {
+        if (symbol == RANK_UNUSED) return unusedLeft > 0;
+        if (symbol == RANK_ESCAPE) return remaining > RANK_ESCAPE;
+        return symbol < remaining;
+    }
+
+    private static int rankCumulative(int symbol, int remaining, int unusedLeft) {
+        int cumulative = 0;
+        for (int s = 0; s < symbol; s++) if (rankAllowed(s, remaining, unusedLeft)) cumulative += RANK_FREQ[s];
+        return cumulative;
+    }
+
+    private void encodePaletteLayout(RangeEncoder coder, int[] cells, int[] palette) {
+        List<Integer> remaining = new ArrayList<>();
+        for (int id : firstAppearance(cells)) remaining.add(id);
+        // a duplicate of a used id counts as unused: ids are consumed as they are met
+        List<Integer> probe = new ArrayList<>(remaining);
+        int unused = 0;
+        for (int id : palette) { if (!probe.remove((Integer) id)) unused++; }
+        int symbol = Math.min(unused, 7);
+        coder.encode(UNUSED_COUNT_CUM[symbol], UNUSED_COUNT_FREQ[symbol], 65536);
+        if (symbol == 7) coder.encode(unused - 7, 1, 256);
+        int unusedLeft = unused;
+        for (int id : palette) {
+            int rank = remaining.indexOf(id);
+            int total = rankTotal(remaining.size(), unusedLeft);
+            if (rank < 0) {
+                coder.encode(rankCumulative(RANK_UNUSED, remaining.size(), unusedLeft), RANK_FREQ[RANK_UNUSED], total);
+                coder.encode(id, 1, 32768);
+                unusedLeft--;
+            } else {
+                int sym = Math.min(rank, RANK_ESCAPE);
+                coder.encode(rankCumulative(sym, remaining.size(), unusedLeft), RANK_FREQ[sym], total);
+                if (sym == RANK_ESCAPE) coder.encode(rank - RANK_ESCAPE, 1, 256);
+                remaining.remove(rank);
+            }
+        }
+    }
+
+    private int[] decodePaletteLayout(RangeDecoder coder, int[] cells) {
+        List<Integer> remaining = new ArrayList<>();
+        for (int id : firstAppearance(cells)) remaining.add(id);
+        int target = coder.target(65536), symbol = 0;
+        while (symbol < 7 && UNUSED_COUNT_CUM[symbol + 1] <= target) symbol++;
+        coder.update(UNUSED_COUNT_CUM[symbol], UNUSED_COUNT_FREQ[symbol]);
+        int unused = symbol;
+        if (symbol == 7) { int extra = coder.target(256); coder.update(extra, 1); unused = 7 + extra; }
+        int count = remaining.size() + unused;
+        if (count > 256) throw new IllegalArgumentException("palette size");
+        int[] palette = new int[count];
+        int unusedLeft = unused;
+        for (int j = 0; j < count; j++) {
+            int total = rankTotal(remaining.size(), unusedLeft);
+            int at = coder.target(total), cumulative = 0, sym = 0;
+            while (true) {
+                if (rankAllowed(sym, remaining.size(), unusedLeft)) {
+                    if (cumulative + RANK_FREQ[sym] > at) break;
+                    cumulative += RANK_FREQ[sym];
+                }
+                if (++sym >= RANK_FREQ.length) throw new IllegalArgumentException("palette layout");
+            }
+            coder.update(cumulative, RANK_FREQ[sym]);
+            if (sym == RANK_UNUSED) {
+                int id = coder.target(32768);
+                coder.update(id, 1);
+                palette[j] = id; unusedLeft--;
+            } else {
+                int rank = sym;
+                if (sym == RANK_ESCAPE) { int extra = coder.target(256); coder.update(extra, 1); rank = RANK_ESCAPE + extra; }
+                if (rank >= remaining.size()) throw new IllegalArgumentException("palette rank");
+                palette[j] = remaining.remove(rank);
+            }
+        }
+        return palette;
     }
 
     // ---- encoding ---------------------------------------------------------------------------
@@ -380,6 +508,11 @@ public final class ChunkBodyCodec {
             } else if (mode == MODE_MODELLED) {
                 encodePresence(coder, sortedDistinct(s.cells), state.prevSet);
                 encodeCells(coder, s.cells, state, index, minY);
+                int[] natural = firstAppearance(s.cells);
+                boolean ordered = natural != null && Arrays.equals(natural, s.block.palette);
+                encodeOrderedFlag(coder, ordered, state.prevOrdered);
+                if (!ordered) encodePaletteLayout(coder, s.cells, s.block.palette);
+                state.prevOrdered = ordered ? 1 : 0;
                 raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
             } else {
                 raw.varint(s.end - s.start);
@@ -605,7 +738,10 @@ public final class ChunkBodyCodec {
                 int[] set = decodePresence(coder, state.prevSet);
                 if (set.length == 0) throw new IllegalArgumentException("empty palette");
                 cells = decodeCells(coder, set, state, index, minY);
-                if (!writeCanonical(sections, cells)) throw new IllegalArgumentException("not canonical");
+                boolean ordered = decodeOrderedFlag(coder, state.prevOrdered);
+                int[] palette = ordered ? firstAppearance(cells) : decodePaletteLayout(coder, cells);
+                state.prevOrdered = ordered ? 1 : 0;
+                if (palette == null || !writeWithPalette(sections, cells, palette)) throw new IllegalArgumentException("not canonical");
                 int from = raw.p;
                 skipBiomes(raw);
                 sections.bytes(encoded, from, raw.p - from);
