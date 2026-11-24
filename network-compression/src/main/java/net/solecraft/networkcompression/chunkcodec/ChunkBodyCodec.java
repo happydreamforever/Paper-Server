@@ -1,0 +1,649 @@
+package net.solecraft.networkcompression.chunkcodec;
+
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+
+/**
+ * Lossless codec for the body of a 1.21.11 chunk-with-light packet (everything after the chunk X/Z).
+ * <p>
+ * The decoder rebuilds the exact bytes the server would otherwise have sent, so the vanilla client
+ * handler and the terrain cache keep working on unmodified packets. Block states are coded with an
+ * arithmetic coder driven by a static {@link Prior}; heightmaps that follow from the blocks are not
+ * sent; everything the model does not understand (biomes, block entities, light, unusual sections)
+ * is carried verbatim and left to the transport's stream compression.
+ * <p>
+ * Every encoded chunk is meant to be verified by decoding it again ({@link #encodeVerified}); callers
+ * fall back to the ordinary packet when that returns {@code null}.
+ */
+public final class ChunkBodyCodec {
+    public static final int FORMAT = 1;
+    static final int CELLS = 4096;
+    private static final long SCALE = 1L << 30;
+    private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
+    private static final int[] OTHER_CUM = new int[OTHER_FREQ.length + 1];
+    static {
+        for (int i = 0; i < OTHER_FREQ.length; i++) OTHER_CUM[i + 1] = OTHER_CUM[i] + OTHER_FREQ[i];
+    }
+    static final int MODE_UNIFORM = 0, MODE_MODELLED = 1, MODE_RAW = 2, MODE_NONE = 3;
+    private static final int MAX_SECTIONS = 64;
+
+    private final Prior prior;
+    private final BlockInfo info;
+    private final int[] presenceSorted;
+
+    public ChunkBodyCodec(Prior prior, BlockInfo info) {
+        this.prior = prior; this.info = info;
+        this.presenceSorted = prior.presenceIds.clone();
+        Arrays.sort(presenceSorted);
+    }
+
+    // ---- byte helpers -----------------------------------------------------------------------
+
+    static final class Reader {
+        final byte[] b;
+        int p;
+        final int end;
+        Reader(byte[] b, int p, int end) { this.b = b; this.p = p; this.end = end; }
+        int u8() { if (p >= end) throw new IllegalArgumentException("truncated"); return b[p++] & 0xFF; }
+        int varint() {
+            int value = 0;
+            for (int shift = 0; shift < 35; shift += 7) {
+                int x = u8();
+                value |= (x & 0x7F) << shift;
+                if (x < 0x80) return value;
+            }
+            throw new IllegalArgumentException("varint too long");
+        }
+        int skip(int n) {
+            if (n < 0 || n > end - p) throw new IllegalArgumentException("truncated");
+            int from = p; p += n; return from;
+        }
+        short int16() { int hi = u8(); return (short) ((hi << 8) | u8()); }
+        long int64(int at) {
+            long v = 0;
+            for (int i = 0; i < 8; i++) v = (v << 8) | (b[at + i] & 0xFFL);
+            return v;
+        }
+    }
+
+    static final class Out {
+        byte[] buf = new byte[256];
+        int len;
+        void u8(int v) { if (len == buf.length) buf = Arrays.copyOf(buf, len * 2); buf[len++] = (byte) v; }
+        void varint(int v) { while ((v & ~0x7F) != 0) { u8((v & 0x7F) | 0x80); v >>>= 7; } u8(v); }
+        void bytes(byte[] src, int off, int n) {
+            if (len + n > buf.length) buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
+            System.arraycopy(src, off, buf, len, n); len += n;
+        }
+        void int16(int v) { u8(v >> 8); u8(v); }
+        void int64(long v) { for (int i = 56; i >= 0; i -= 8) u8((int) (v >>> i)); }
+        byte[] toArray() { return Arrays.copyOf(buf, len); }
+    }
+
+    // ---- parsing ----------------------------------------------------------------------------
+
+    static final class Container {
+        int bits;
+        int[] palette;     // null for direct (global id) containers
+        int dataStart;
+        int end;
+    }
+
+    static final class Sec {
+        int start, end, blockStart, blockEnd, biomeStart, biomeEnd, count;
+        Container block;
+        int[] cells;       // global state ids; null when the container cannot be unpacked
+    }
+
+    static final class Parsed {
+        int hmStart, hmEnd, hmCount;
+        int[] hmTypes;
+        long[][] hmData;
+        int secStart, secEnd;
+        List<Sec> sections;
+        int tailStart, end;
+    }
+
+    static Parsed parse(byte[] body) {
+        Reader r = new Reader(body, 0, body.length);
+        Parsed out = new Parsed();
+        out.hmStart = 0;
+        out.hmCount = r.varint();
+        if (out.hmCount < 0 || out.hmCount > 8) throw new IllegalArgumentException("heightmaps");
+        out.hmTypes = new int[out.hmCount];
+        out.hmData = new long[out.hmCount][];
+        for (int i = 0; i < out.hmCount; i++) {
+            out.hmTypes[i] = r.varint();
+            int n = r.varint();
+            if (n < 0 || n > 1024) throw new IllegalArgumentException("heightmap size");
+            int at = r.skip(n * 8);
+            long[] data = new long[n];
+            for (int k = 0; k < n; k++) data[k] = r.int64(at + k * 8);
+            out.hmData[i] = data;
+        }
+        out.hmEnd = r.p;
+        int length = r.varint();
+        out.secStart = r.p;
+        if (length < 0 || length > body.length - r.p) throw new IllegalArgumentException("sections length");
+        out.secEnd = r.p + length;
+        out.tailStart = out.secEnd; out.end = body.length;
+        out.sections = parseSections(body, out.secStart, out.secEnd);
+        return out;
+    }
+
+    static List<Sec> parseSections(byte[] b, int start, int end) {
+        List<Sec> list = new ArrayList<>();
+        Reader r = new Reader(b, start, end);
+        while (r.p < end) {
+            if (list.size() >= MAX_SECTIONS) throw new IllegalArgumentException("too many sections");
+            Sec s = new Sec();
+            s.start = r.p;
+            s.count = r.int16();
+            s.blockStart = r.p;
+            s.block = container(r, CELLS, 8);
+            s.blockEnd = r.p;
+            s.biomeStart = r.p;
+            container(r, 64, 3);
+            s.biomeEnd = r.p; s.end = r.p;
+            s.cells = unpack(b, s.block);
+            list.add(s);
+        }
+        return list;
+    }
+
+    private static Container container(Reader r, int cells, int maxLocalBits) {
+        Container c = new Container();
+        c.bits = r.u8();
+        if (c.bits == 0) {
+            c.palette = new int[] {r.varint()};
+            c.dataStart = r.p; c.end = r.p;
+            return c;
+        }
+        if (c.bits > 15) throw new IllegalArgumentException("container bits");
+        if (c.bits <= maxLocalBits) {
+            int n = r.varint();
+            if (n < 1 || n > (1 << c.bits)) throw new IllegalArgumentException("palette size");
+            c.palette = new int[n];
+            for (int i = 0; i < n; i++) c.palette[i] = r.varint();
+        }
+        int per = 64 / c.bits;
+        c.dataStart = r.skip(((cells + per - 1) / per) * 8);
+        c.end = r.p;
+        return c;
+    }
+
+    /** Global state ids of a block-state container, or null when an index is out of range. */
+    static int[] unpack(byte[] b, Container c) {
+        int[] cells = new int[CELLS];
+        if (c.bits == 0) { Arrays.fill(cells, c.palette[0]); return cells; }
+        int per = 64 / c.bits;
+        long mask = (1L << c.bits) - 1;
+        int i = 0;
+        for (int at = c.dataStart; i < CELLS; at += 8) {
+            long word = 0;
+            for (int k = 0; k < 8; k++) word = (word << 8) | (b[at + k] & 0xFFL);
+            for (int j = 0; j < per && i < CELLS; j++, i++) {
+                int v = (int) ((word >>> (j * c.bits)) & mask);
+                if (c.palette != null) {
+                    if (v >= c.palette.length) return null;
+                    v = c.palette[v];
+                }
+                cells[i] = v;
+            }
+        }
+        return cells;
+    }
+
+    // ---- canonical re-serialisation ---------------------------------------------------------
+
+    /** Writes the section header count and block container the way vanilla would for these cells, or returns false. */
+    private boolean writeCanonical(Out out, int[] cells) {
+        int[] palette = new int[257];
+        int m = 0;
+        int[] index = new int[CELLS];
+        int lastId = -1, lastIndex = -1, nonAir = 0;
+        for (int i = 0; i < CELLS; i++) {
+            int id = cells[i];
+            if (id != lastId) {
+                int found = -1;
+                for (int k = 0; k < m; k++) if (palette[k] == id) { found = k; break; }
+                if (found < 0) { if (m == 256) return false; palette[m] = id; found = m++; }
+                lastId = id; lastIndex = found;
+            }
+            index[i] = lastIndex;
+            if (!info.isAir(id)) nonAir++;
+        }
+        out.int16(nonAir);
+        if (m == 1) { // vanilla keeps single-valued containers at zero bits
+            out.u8(0); out.varint(palette[0]);
+            return true;
+        }
+        int bits = m <= 16 ? 4 : 32 - Integer.numberOfLeadingZeros(m - 1);
+        out.u8(bits);
+        out.varint(m);
+        for (int k = 0; k < m; k++) out.varint(palette[k]);
+        int per = 64 / bits;
+        int longs = (CELLS + per - 1) / per;
+        for (int word = 0; word < longs; word++) {
+            long v = 0;
+            for (int j = 0; j < per; j++) {
+                int at = word * per + j;
+                if (at >= CELLS) break;
+                v |= (long) index[at] << (j * bits);
+            }
+            out.int64(v);
+        }
+        return true;
+    }
+
+    // ---- section classification -------------------------------------------------------------
+
+    int classify(byte[] body, Sec s) {
+        if (s.cells == null) return MODE_RAW;
+        if (s.block.bits == 0) {
+            int id = s.block.palette[0];
+            return s.count == (info.isAir(id) ? 0 : CELLS) && id >= 0 && id < 32768 ? MODE_UNIFORM : MODE_RAW;
+        }
+        if (s.block.bits > 8) return MODE_RAW;
+        Out check = new Out();
+        for (int id : s.cells) if (id < 0 || id >= 32768) return MODE_RAW;
+        if (!writeCanonical(check, s.cells)) return MODE_RAW;
+        if (check.len != s.blockEnd - s.start) return MODE_RAW;
+        for (int i = 0; i < check.len; i++) if (check.buf[i] != body[s.start + i]) return MODE_RAW;
+        // A canonical single-value rewrite would have changed the container; keep those raw.
+        return MODE_MODELLED;
+    }
+
+    // ---- shared model pieces ----------------------------------------------------------------
+
+    static int yClass(int worldY, int minY) {
+        int fromBottom = worldY - minY;
+        if (fromBottom >= 0 && fromBottom < 6) return 1 + fromBottom;
+        if (worldY >= 0 && worldY < 8) return 7 + worldY;
+        return 0;
+    }
+
+    static long key3(int yc, int below, int west, int north) {
+        return ((long) yc << 48) | ((long) (below + 4) << 32) | ((long) (west + 4) << 16) | (north + 4);
+    }
+
+    static long key1(int yc, int below) { return ((long) yc << 16) | (below + 4); }
+
+    private static final class Freqs {
+        final int[] f;
+        final int[] cum;
+        final int total;
+        Freqs(int[] f) {
+            this.f = f; cum = new int[f.length + 1];
+            for (int i = 0; i < f.length; i++) cum[i + 1] = cum[i] + f[i];
+            total = cum[f.length];
+        }
+    }
+
+    private Freqs cellFreqs(int[] set, int yc, int below, int west, int north) {
+        int m = set.length;
+        Prior.Ctx x3 = prior.c3.get(key3(yc, below, west, north));
+        Prior.Ctx x1 = prior.c1.get(key1(yc, below));
+        long[] p = new long[m];
+        long sum = 0;
+        long uniform = SCALE / m;
+        long d0 = prior.t0 * 10 + 4;
+        for (int s = 0; s < m; s++) {
+            int id = set[s];
+            long c0 = id < prior.c0.length ? prior.c0[id] : 0;
+            long p0 = (c0 * 10 * SCALE + 4 * uniform) / d0;
+            long p1 = x1 == null ? p0 : ((long) x1.count(id) * 10 * SCALE + 4 * p0) / (x1.total * 10 + 4);
+            long p3 = x3 == null ? p1 : ((long) x3.count(id) * 10 * SCALE + 4 * p1) / (x3.total * 10 + 4);
+            p[s] = p3; sum += p3;
+        }
+        int[] f = new int[m];
+        long room = 65536 - m;
+        for (int s = 0; s < m; s++) f[s] = 1 + (sum == 0 ? (int) (room / m) : (int) (p[s] * room / sum));
+        return new Freqs(f);
+    }
+
+    static final class State {
+        int prevMode = MODE_NONE;
+        int prevTopId = -1;
+        int[] prevSet = new int[0];
+        int[] below;                // top layer of the previous section; null before the first
+    }
+
+    static int[] sortedDistinct(int[] cells) {
+        int[] copy = cells.clone();
+        Arrays.sort(copy);
+        int n = 0;
+        for (int i = 0; i < copy.length; i++) if (i == 0 || copy[i] != copy[i - 1]) copy[n++] = copy[i];
+        return Arrays.copyOf(copy, n);
+    }
+
+    private static int topCenter(int[] cells) { return cells[15 * 256 + 8 * 16 + 8]; }
+
+    private static int[] topLayer(int[] cells) { return Arrays.copyOfRange(cells, CELLS - 256, CELLS); }
+
+    void advance(State state, int mode, int[] cells) {
+        state.prevMode = mode;
+        if (cells == null) { state.prevSet = new int[0]; state.below = null; state.prevTopId = -1; return; }
+        state.prevSet = sortedDistinct(cells);
+        state.below = topLayer(cells);
+        state.prevTopId = topCenter(cells);
+    }
+
+    // ---- encoding ---------------------------------------------------------------------------
+
+    /** Encodes {@code body}, or returns null when it is not a chunk body this codec understands. */
+    public byte[] encode(byte[] body, int minY) {
+        try {
+            return encodeChecked(body, minY);
+        } catch (IllegalArgumentException | IndexOutOfBoundsException unsupported) {
+            return null;
+        }
+    }
+
+    /** Encodes, decodes the result again and returns it only when the round trip reproduces {@code body}. */
+    public byte[] encodeVerified(byte[] body, int minY) {
+        byte[] encoded = encode(body, minY);
+        if (encoded == null) return null;
+        try {
+            return Arrays.equals(decode(encoded, minY), body) ? encoded : null;
+        } catch (RuntimeException broken) {
+            return null;
+        }
+    }
+
+    private byte[] encodeChecked(byte[] body, int minY) {
+        Parsed parsed = parse(body);
+        Out raw = new Out();
+        RangeEncoder coder = new RangeEncoder();
+        raw.u8(FORMAT);
+        boolean recomputed = heightmapsFollow(parsed, minY);
+        raw.u8(recomputed ? 1 : 0);
+        if (recomputed) {
+            raw.varint(parsed.hmCount);
+            for (int type : parsed.hmTypes) raw.varint(type);
+        } else raw.bytes(body, parsed.hmStart, parsed.hmEnd - parsed.hmStart);
+        raw.varint(parsed.sections.size());
+        State state = new State();
+        for (int index = 0; index < parsed.sections.size(); index++) {
+            Sec s = parsed.sections.get(index);
+            int mode = classify(body, s);
+            int[] row = prior.modeFreq[state.prevMode];
+            int cumulative = 0;
+            for (int k = 0; k < mode; k++) cumulative += row[k];
+            coder.encode(cumulative, row[mode], 65536);
+            if (mode == MODE_UNIFORM) {
+                encodeUniform(coder, s.block.palette[0], state.prevTopId);
+                raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
+            } else if (mode == MODE_MODELLED) {
+                encodePresence(coder, sortedDistinct(s.cells), state.prevSet);
+                encodeCells(coder, s.cells, state, index, minY);
+                raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
+            } else {
+                raw.varint(s.end - s.start);
+                raw.bytes(body, s.start, s.end - s.start);
+            }
+            advance(state, mode, mode == MODE_RAW && s.cells == null ? null : s.cells);
+        }
+        raw.varint(parsed.end - parsed.tailStart);
+        raw.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
+        byte[] rangeBytes = coder.finish();
+        Out out = new Out();
+        out.varint(raw.len);
+        out.bytes(raw.buf, 0, raw.len);
+        out.bytes(rangeBytes, 0, rangeBytes.length);
+        return out.toArray();
+    }
+
+    private void encodeUniform(RangeEncoder coder, int id, int prevTopId) {
+        int ctx = prior.uniformContext(prevTopId);
+        Prior.Ctx dist = prior.uniformDistribution[ctx];
+        int[] f = prior.uniformFreq(ctx);
+        int symbol = -1, escape = -1;
+        for (int i = 0; i < dist.ids.length; i++) {
+            if (dist.ids[i] == id) symbol = i;
+            if (dist.ids[i] == Prior.ESCAPE) escape = i;
+        }
+        int use = symbol >= 0 ? symbol : escape;
+        int cumulative = 0;
+        for (int i = 0; i < use; i++) cumulative += f[i];
+        int total = 0;
+        for (int v : f) total += v;
+        coder.encode(cumulative, f[use], total);
+        if (symbol < 0) coder.encode(id, 1, 32768);
+    }
+
+    private int decodeUniform(RangeDecoder coder, int prevTopId) {
+        int ctx = prior.uniformContext(prevTopId);
+        Prior.Ctx dist = prior.uniformDistribution[ctx];
+        int[] f = prior.uniformFreq(ctx);
+        int total = 0;
+        for (int v : f) total += v;
+        int target = coder.target(total), cumulative = 0, symbol = 0;
+        while (symbol < f.length - 1 && cumulative + f[symbol] <= target) cumulative += f[symbol++];
+        coder.update(cumulative, f[symbol]);
+        if (dist.ids[symbol] != Prior.ESCAPE) return dist.ids[symbol];
+        int raw = coder.target(32768);
+        coder.update(raw, 1);
+        return raw;
+    }
+
+    private void encodePresence(RangeEncoder coder, int[] set, int[] prevSet) {
+        for (int k = 0; k < prior.presenceIds.length; k++) {
+            int id = prior.presenceIds[k];
+            boolean present = Arrays.binarySearch(set, id) >= 0;
+            boolean before = Arrays.binarySearch(prevSet, id) >= 0;
+            int one = clamp(before ? prior.presenceAfterPresent[k] : prior.presenceAfterAbsent[k]);
+            if (present) coder.encode(65536 - one, one, 65536); else coder.encode(0, 65536 - one, 65536);
+        }
+        int[] others = new int[set.length];
+        int c = 0;
+        for (int id : set) if (Arrays.binarySearch(presenceSorted, id) < 0) others[c++] = id;
+        int symbol = Math.min(c, 7);
+        coder.encode(OTHER_CUM[symbol], OTHER_FREQ[symbol], 65536);
+        if (symbol == 7) coder.encode(c - 7, 1, 256);
+        for (int i = 0; i < c; i++) coder.encode(others[i], 1, 32768);
+    }
+
+    private int[] decodePresence(RangeDecoder coder, int[] prevSet) {
+        int[] found = new int[prior.presenceIds.length + 264];
+        int n = 0;
+        for (int k = 0; k < prior.presenceIds.length; k++) {
+            int id = prior.presenceIds[k];
+            boolean before = Arrays.binarySearch(prevSet, id) >= 0;
+            int one = clamp(before ? prior.presenceAfterPresent[k] : prior.presenceAfterAbsent[k]);
+            int target = coder.target(65536);
+            if (target >= 65536 - one) { coder.update(65536 - one, one); found[n++] = id; }
+            else coder.update(0, 65536 - one);
+        }
+        int target = coder.target(65536), symbol = 0;
+        while (symbol < 7 && OTHER_CUM[symbol + 1] <= target) symbol++;
+        coder.update(OTHER_CUM[symbol], OTHER_FREQ[symbol]);
+        int c = symbol;
+        if (symbol == 7) { int extra = coder.target(256); coder.update(extra, 1); c = 7 + extra; }
+        for (int i = 0; i < c; i++) {
+            int id = coder.target(32768);
+            coder.update(id, 1);
+            found[n++] = id;
+        }
+        int[] set = Arrays.copyOf(found, n);
+        Arrays.sort(set);
+        return set;
+    }
+
+    private static int clamp(int p) { return Math.max(16, Math.min(65520, p)); }
+
+    private void encodeCells(RangeEncoder coder, int[] cells, State state, int sectionIndex, int minY) {
+        int[] set = sortedDistinct(cells);
+        int m = set.length;
+        if (m <= 1) return;
+        Map<Long, Freqs> memo = new HashMap<>();
+        for (int i = 0; i < CELLS; i++) {
+            int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
+            int below = y > 0 ? cells[i - 256] : state.below != null ? state.below[i] : -1;
+            int west = x > 0 ? cells[i - 1] : -2, north = z > 0 ? cells[i - 16] : -3;
+            int yc = yClass(minY + sectionIndex * 16 + y, minY);
+            long key = key3(yc, below, west, north);
+            Freqs table = memo.get(key);
+            if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
+            int symbol = Arrays.binarySearch(set, cells[i]);
+            coder.encode(table.cum[symbol], table.f[symbol], table.total);
+        }
+    }
+
+    private int[] decodeCells(RangeDecoder coder, int[] set, State state, int sectionIndex, int minY) {
+        int m = set.length;
+        int[] cells = new int[CELLS];
+        if (m == 1) { Arrays.fill(cells, set[0]); return cells; }
+        Map<Long, Freqs> memo = new HashMap<>();
+        for (int i = 0; i < CELLS; i++) {
+            int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
+            int below = y > 0 ? cells[i - 256] : state.below != null ? state.below[i] : -1;
+            int west = x > 0 ? cells[i - 1] : -2, north = z > 0 ? cells[i - 16] : -3;
+            int yc = yClass(minY + sectionIndex * 16 + y, minY);
+            long key = key3(yc, below, west, north);
+            Freqs table = memo.get(key);
+            if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
+            int target = coder.target(table.total);
+            int symbol = 0;
+            while (symbol < m - 1 && table.cum[symbol + 1] <= target) symbol++;
+            coder.update(table.cum[symbol], table.f[symbol]);
+            cells[i] = set[symbol];
+        }
+        return cells;
+    }
+
+    // ---- heightmaps -------------------------------------------------------------------------
+
+    private boolean heightmapsFollow(Parsed parsed, int minY) {
+        if (parsed.hmCount == 0) return false;
+        int[][] cells = new int[parsed.sections.size()][];
+        for (int i = 0; i < cells.length; i++) {
+            cells[i] = parsed.sections.get(i).cells;
+            if (cells[i] == null) return false;
+        }
+        for (int i = 0; i < parsed.hmCount; i++) {
+            int type = parsed.hmTypes[i];
+            if (type < 0 || type > 5) return false;
+            long[] expected = computeHeightmap(cells, type);
+            if (!Arrays.equals(expected, parsed.hmData[i])) return false;
+        }
+        return true;
+    }
+
+    private long[] computeHeightmap(int[][] sections, int type) {
+        int total = sections.length * 16;
+        int bits = 32 - Integer.numberOfLeadingZeros(total); // ceilLog2(total + 1)
+        int per = 64 / bits;
+        long[] longs = new long[(256 + per - 1) / per];
+        for (int column = 0; column < 256; column++) {
+            int height = 0;
+            find:
+            for (int section = sections.length - 1; section >= 0; section--) {
+                int[] cells = sections[section];
+                for (int y = 15; y >= 0; y--) {
+                    if (info.heightmapTest(type, cells[(y << 8) | column])) {
+                        height = section * 16 + y + 1;
+                        break find;
+                    }
+                }
+            }
+            longs[column / per] |= (long) height << ((column % per) * bits);
+        }
+        return longs;
+    }
+
+    // ---- decoding ---------------------------------------------------------------------------
+
+    public byte[] decode(byte[] encoded, int minY) {
+        Reader head = new Reader(encoded, 0, encoded.length);
+        int rawLength = head.varint();
+        int rawStart = head.p;
+        if (rawLength < 0 || rawLength > encoded.length - rawStart) throw new IllegalArgumentException("raw length");
+        Reader raw = new Reader(encoded, rawStart, rawStart + rawLength);
+        RangeDecoder coder = new RangeDecoder(encoded, rawStart + rawLength, encoded.length);
+        if (raw.u8() != FORMAT) throw new IllegalArgumentException("format");
+        boolean recomputed = raw.u8() == 1;
+        int hmCount = 0;
+        int[] hmTypes = null;
+        int hmFrom = 0, hmLength = 0;
+        if (recomputed) {
+            hmCount = raw.varint();
+            if (hmCount < 0 || hmCount > 8) throw new IllegalArgumentException("heightmaps");
+            hmTypes = new int[hmCount];
+            for (int i = 0; i < hmCount; i++) hmTypes[i] = raw.varint();
+        } else {
+            int begin = raw.p;
+            int n = raw.varint();
+            if (n < 0 || n > 8) throw new IllegalArgumentException("heightmaps");
+            for (int i = 0; i < n; i++) { raw.varint(); raw.skip(raw.varint() * 8); }
+            hmFrom = begin; hmLength = raw.p - begin;
+        }
+        int count = raw.varint();
+        if (count < 0 || count > MAX_SECTIONS) throw new IllegalArgumentException("sections");
+        Out sections = new Out();
+        List<int[]> decodedCells = new ArrayList<>();
+        State state = new State();
+        for (int index = 0; index < count; index++) {
+            int[] row = prior.modeFreq[state.prevMode];
+            int target = coder.target(65536), mode = 0, cumulative = 0;
+            while (mode < 2 && cumulative + row[mode] <= target) cumulative += row[mode++];
+            coder.update(cumulative, row[mode]);
+            int[] cells;
+            if (mode == MODE_UNIFORM) {
+                int id = decodeUniform(coder, state.prevTopId);
+                sections.int16(info.isAir(id) ? 0 : CELLS);
+                sections.u8(0); sections.varint(id);
+                int from = raw.p;
+                skipBiomes(raw);
+                sections.bytes(encoded, from, raw.p - from);
+                cells = new int[CELLS];
+                Arrays.fill(cells, id);
+            } else if (mode == MODE_MODELLED) {
+                int[] set = decodePresence(coder, state.prevSet);
+                if (set.length == 0) throw new IllegalArgumentException("empty palette");
+                cells = decodeCells(coder, set, state, index, minY);
+                if (!writeCanonical(sections, cells)) throw new IllegalArgumentException("not canonical");
+                int from = raw.p;
+                skipBiomes(raw);
+                sections.bytes(encoded, from, raw.p - from);
+            } else if (mode == MODE_RAW) {
+                int length = raw.varint();
+                int from = raw.skip(length);
+                sections.bytes(encoded, from, length);
+                List<Sec> one = parseSections(encoded, from, from + length);
+                cells = one.size() == 1 ? one.get(0).cells : null;
+            } else throw new IllegalArgumentException("mode");
+            advance(state, mode, cells);
+            decodedCells.add(cells);
+        }
+        int tailLength = raw.varint();
+        int tailFrom = raw.skip(tailLength);
+        if (raw.p != raw.end) throw new IllegalArgumentException("trailing data");
+        Out body = new Out();
+        if (recomputed) {
+            int[][] grid = decodedCells.toArray(new int[0][]);
+            for (int[] cells : grid) if (cells == null) throw new IllegalArgumentException("heightmaps without cells");
+            body.varint(hmCount);
+            for (int type : hmTypes) {
+                long[] longs = computeHeightmap(grid, type);
+                body.varint(type); body.varint(longs.length);
+                for (long v : longs) body.int64(v);
+            }
+        } else body.bytes(encoded, hmFrom, hmLength);
+        body.varint(sections.len);
+        body.bytes(sections.buf, 0, sections.len);
+        body.bytes(encoded, tailFrom, tailLength);
+        return body.toArray();
+    }
+
+    private static void skipBiomes(Reader raw) {
+        int bits = raw.u8();
+        if (bits == 0) { raw.varint(); return; }
+        if (bits <= 3) { int n = raw.varint(); for (int i = 0; i < n; i++) raw.varint(); }
+        int per = 64 / bits;
+        raw.skip(((64 + per - 1) / per) * 8);
+    }
+}

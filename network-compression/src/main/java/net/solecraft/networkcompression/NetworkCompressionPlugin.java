@@ -142,8 +142,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             && player.getListeningPluginChannels().contains(NebPaperConnection.FIELD_CAPABILITY);
         boolean inlineCapable = settings.inlineFrames()
             && player.getListeningPluginChannels().contains(NebPaperConnection.INLINE_CAPABILITY);
+        var codecSupport = settings.chunkCodec() && inlineCapable ? net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get() : null;
+        boolean chunkCodecCapable = codecSupport != null && player.getListeningPluginChannels().contains(codecSupport.capability());
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
-            fieldCapable, inlineCapable);
+            fieldCapable, inlineCapable, chunkCodecCapable);
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 

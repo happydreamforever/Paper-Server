@@ -1,6 +1,6 @@
 import org.gradle.kotlin.dsl.support.serviceOf
 
-version = "1.2.0"
+version = "1.3.0"
 
 val mockitoAgent = configurations.create("mockitoAgent")
 // Runtime libraries packed into the plugin JAR, so a server needs exactly one file and
@@ -23,6 +23,10 @@ dependencies {
 }
 tasks.test {
     useJUnitPlatform()
+    // Optional offline corpus of recorded chunks (comma-separated .scpr files) for the codec round-trip test.
+    System.getProperty("neb.chunk.corpus")?.let { systemProperty("neb.chunk.corpus", it) }
+    System.getProperty("neb.codec.writeGolden")?.let { systemProperty("neb.codec.writeGolden", it) }
+    testLogging { showStandardStreams = true }
     jvmArgs("-javaagent:${mockitoAgent.singleFile.absolutePath}")
 }
 tasks.jar {

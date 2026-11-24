@@ -96,6 +96,7 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.compact-headers` | `true` | Protocol 2: 5-byte aggregate channel name. |
 | `transport.field-codec` | `true` | Protocol 3: compact keep-alive/tick frames and entity repeats (needs compact-headers). |
 | `transport.inline-frames` | `true` | Put entity-spawn bundles, terrain cache references and keep-alives inside the batches instead of separate packets. Only used with clients that advertise it (solecraft.10+). |
+| `transport.chunk-codec` | `true` | Send uncached terrain in the lossless block-state coding (about 60% smaller before stream compression). Needs `inline-frames` and a solecraft.11+ client with the same model. |
 | `console.enabled` | `true` | Live traffic lines on the console. |
 | `console.interval-seconds` | `10` | One line per player every N seconds; `0` = only connect/disconnect lines. |
 | `console.quiet-below-bytes-per-second` | `0` | Skip a player's line while below this rate; `0` = always print. |

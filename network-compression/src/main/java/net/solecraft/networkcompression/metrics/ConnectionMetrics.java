@@ -59,8 +59,15 @@ public final class ConnectionMetrics {
 
     /** Compressed-transport state as last published by the NEB adapter. */
     public record TransportView(State state, int protocol, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames,
-                                long cacheReferences, long fullChunks, long cacheMisses, long avoidedChunkBytes) {
+                                long cacheReferences, long fullChunks, long cacheMisses, long avoidedChunkBytes,
+                                long codecChunks, long codecOriginalBytes, long codecEncodedBytes) {
         public static final TransportView NOT_INSTALLED = new TransportView(State.NOT_INSTALLED, 0, false, false, false, 0, 0, 0, 0);
+
+        public TransportView(State state, int protocol, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames,
+                             long cacheReferences, long fullChunks, long cacheMisses, long avoidedChunkBytes) {
+            this(state, protocol, compactHeaders, fieldCodec, inlineFrames, cacheReferences, fullChunks, cacheMisses,
+                avoidedChunkBytes, 0, 0, 0);
+        }
 
         public enum State {
             /** Transport disabled in config or unavailable on this server. */

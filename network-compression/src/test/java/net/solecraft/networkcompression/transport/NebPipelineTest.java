@@ -552,6 +552,51 @@ class NebPipelineTest {
             return entries;
         } finally { data.release(); }
     }
+    private void installCodec() {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false, true, true);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+    }
+    private static byte[] codecFixture() throws Exception {
+        try (var input = NebPipelineTest.class.getResourceAsStream("/net/solecraft/networkcompression/chunkcodec/chunk-1.bin")) { return input.readAllBytes(); }
+    }
+    @Test void codedChunkRebuildsTheOriginalBodyAndARejectedOneFallsBackToTheOrdinaryPacket() throws Exception {
+        installCodec(); enable();
+        byte[] snapshot = codecFixture();
+        channel.writeOutbound(encodedChunk(4, -5, snapshot));
+        Payload aggregate = flushBatch();
+        try (var client = new NebCompression()) { // one stream per connection: both batches go through it
+            List<Entry> entries = entries(client, aggregate);
+            assertEquals(List.of("neb:chunk_v2"), entries.stream().map(Entry::type).toList());
+            var frame = new FriendlyByteBuf(Unpooled.wrappedBuffer(entries.getFirst().body()));
+            try {
+                assertEquals(4, frame.readInt()); assertEquals(-5, frame.readInt());
+                long hash = frame.readLong(); // the server hashes the canonical (heightmap-ordered) body, not the fixture's order
+                int zigzag = frame.readVarInt(); int minY = (zigzag >>> 1) ^ -(zigzag & 1);
+                byte[] coded = new byte[frame.readableBytes()]; frame.readBytes(coded);
+                assertTrue(coded.length < snapshot.length);
+                byte[] rebuilt = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get().decode(coded, minY);
+                assertEquals(NebPaperConnection.snapshotHash(rebuilt), hash);
+                assertEquals(snapshot.length, rebuilt.length);
+            } finally { frame.release(); }
+        assertEquals(1, metric("codecChunks"));
+        // The client could not rebuild it: it asks again and the same content must now arrive unchanged.
+        receive("neb:chunk_request", out -> { out.writeInt(4); out.writeInt(-5); });
+        channel.writeOutbound(encodedChunk(4, -5, snapshot));
+            assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        assertEquals(1, metric("codecChunks"));
+        }
+    }
+    @Test void chunkCodecStaysOffUnlessTheClientNegotiatedIt() throws Exception {
+        installInline(); enable();
+        channel.writeOutbound(encodedChunk(1, 1, codecFixture()));
+        try (var client = new NebCompression()) {
+            assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+        assertEquals(0, metric("codecChunks"));
+    }
     private Payload flushBatch() {
         channel.advanceTimeBy(21, TimeUnit.MILLISECONDS); channel.runScheduledPendingTasks();
         return readOutbound();

@@ -7,11 +7,11 @@ import org.bukkit.configuration.ConfigurationSection;
 
 /** Typed, bounded view of config.yml, the plugin's only settings source. */
 public record PluginSettings(boolean transportEnabled, int batchWaitMillis, boolean earlyTerrainGate,
-                             int initialTerrainWaitMillis, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames,
+                             int initialTerrainWaitMillis, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames, boolean chunkCodec,
                              boolean consoleEnabled, int consoleIntervalSeconds, long consoleQuietBelowBytesPerSecond,
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes) {
-    public static final int CONFIG_VERSION = 3;
+    public static final int CONFIG_VERSION = 4;
     /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
     public static final int RECOMMENDED_BATCH_WAIT_MS = 100;
     /** Deprecated JVM switch from 1.0.x; still honoured so old launch scripts keep recording. */
@@ -28,6 +28,7 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             config.getBoolean("transport.compact-headers", true),
             config.getBoolean("transport.field-codec", true),
             config.getBoolean("transport.inline-frames", true),
+            config.getBoolean("transport.chunk-codec", true),
             config.getBoolean("console.enabled", true),
             clamp(config.getInt("console.interval-seconds", 10), 0, 3600),
             Math.max(0L, config.getLong("console.quiet-below-bytes-per-second", 0L)),
@@ -66,6 +67,10 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         if (!stored.contains("transport.inline-frames", true)) {
             notes.add("transport.inline-frames = " + target.getBoolean("transport.inline-frames")
                 + " (new: bundles, cache references and keep-alives ride inside aggregates for solecraft.10+ clients)");
+        }
+        if (!stored.contains("transport.chunk-codec", true)) {
+            notes.add("transport.chunk-codec = " + target.getBoolean("transport.chunk-codec")
+                + " (new: new terrain is sent in a compact lossless block-state coding to clients that support it)");
         }
         int batch = target.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS);
         if (batch < RECOMMENDED_BATCH_WAIT_MS) {

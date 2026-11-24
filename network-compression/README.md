@@ -114,6 +114,23 @@ headroom covers that), and solecraft.9 clients keep sending the 16,384-entry fil
 The sections below record the protocol history of earlier versions. Their event names now
 appear in the debug files rather than in `logs/latest.log`.
 
+## Terrain codec (1.3.0 / solecraft.11)
+
+New terrain a client has not cached is sent as a `neb:chunk_v2` frame instead of a vanilla chunk packet. The
+codec is lossless: the client rebuilds the exact vanilla bytes, checks their hash and hands the normal packet to
+Minecraft, so the terrain cache keeps working unchanged. Block states are coded with an arithmetic coder driven by
+a static model shipped in both jars; heightmaps are not sent (the client recomputes them, verified by the server);
+biomes, block entities and light travel unchanged and are left to the stream compression.
+
+- Measured offline on 233 recorded chunks: block states 5,943 B -> about 1,900 B per chunk (zstd-3 baseline vs coder output); all
+  round trips byte-exact; heightmaps derived for 233/233.
+- Negotiation: the client advertises `neb:chunk_codec_v1/<digest>` in `minecraft:register`; the digest covers the codec
+  version, the model file and the block-state registry facts. The server uses the codec only when its own digest matches.
+- Safety: the server decodes every encoding again before sending; the client verifies the content hash. Any failure sends a
+  `neb:chunk_request` and the server answers with the ordinary packet.
+- Config: server `transport.chunk-codec` (config version 4), client `transport.chunkCodec`.
+- Light (about 850 B per chunk after compression) is still sent as is; predicting it is the next step.
+
 ## Protocol and limits
 
 Wire channels and protocol-1 handshake remain compatible with the existing client.

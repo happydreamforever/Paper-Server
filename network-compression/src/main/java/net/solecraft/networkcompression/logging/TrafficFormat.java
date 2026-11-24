@@ -48,7 +48,8 @@ public final class TrafficFormat {
     public static String transport(TransportView view) {
         return switch (view.state()) {
             case ACTIVE, CLOSED -> "NEB p" + view.protocol() + " refs " + view.cacheReferences()
-                + " full " + view.fullChunks() + " miss " + view.cacheMisses();
+                + " full " + view.fullChunks() + " miss " + view.cacheMisses()
+                + (view.codecChunks() > 0 ? " codec " + view.codecChunks() + " (" + view.codecEncodedBytes() * 100 / Math.max(1, view.codecOriginalBytes()) + "% of raw)" : "");
             case NEGOTIATING -> "NEB negotiating";
             case UNCOMPRESSED -> "uncompressed (no NEB)";
             case NOT_INSTALLED -> "NEB off";
@@ -118,6 +119,10 @@ public final class TrafficFormat {
         if (transport.state() == TransportView.State.ACTIVE || transport.state() == TransportView.State.CLOSED) {
             lines.add("  cache    refs " + transport.cacheReferences() + ", full " + transport.fullChunks() + ", misses "
                 + transport.cacheMisses() + ", avoided " + bytes(transport.avoidedChunkBytes()) + " of chunk data");
+            if (transport.codecChunks() > 0) {
+                lines.add("  codec    " + transport.codecChunks() + " chunks as " + bytes(transport.codecEncodedBytes()) + " before stream compression ("
+                    + bytes(transport.codecOriginalBytes()) + " raw)");
+            }
         }
         return lines;
     }

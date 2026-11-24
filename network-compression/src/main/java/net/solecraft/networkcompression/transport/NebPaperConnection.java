@@ -116,6 +116,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private boolean compactOffered, compactSelected, fieldsOffered, fieldsSelected;
     /** Inline frames are decided at install time from the client's advertisement and config. */
     private boolean inlineFrames, inlineBundle;
+    /** The client decodes neb:chunk_v2 frames (same prior and block registry as this server). */
+    private boolean chunkCodec;
+    private long codecChunks, codecOriginalBytes, codecEncodedBytes;
     private long inlineFramesSent;
     private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
     private long entityDeltaFrames, fieldInputBytesAvoided;
@@ -170,12 +173,18 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
                                              boolean compactCapable, boolean fieldCapable, boolean inlineCapable) {
+        return install(listener, options, earlyCapable, compactCapable, fieldCapable, inlineCapable, false);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
+                                             boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
+                                             boolean chunkCodecCapable) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
         handler.earlyCapable = earlyCapable;
         handler.compactOffered = compactCapable;
         handler.fieldsOffered = compactCapable && fieldCapable;
         handler.inlineFrames = inlineCapable;
+        handler.chunkCodec = inlineCapable && chunkCodecCapable;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -198,6 +207,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 out.addProperty("compact_headers_offered", compactCapable);
                 out.addProperty("early_transport_capable", earlyCapable);
                 out.addProperty("inline_frames_offered", handler.inlineFrames);
+                out.addProperty("chunk_codec_offered", handler.chunkCodec);
                 out.addProperty("initial_terrain_timeout_ms", options.initialTerrainWaitMillis());
             });
         });
@@ -246,7 +256,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         TransportView.State state = closed ? (everEnabled ? TransportView.State.CLOSED : TransportView.State.UNCOMPRESSED)
             : enabled ? TransportView.State.ACTIVE : waitingNotice ? TransportView.State.UNCOMPRESSED : TransportView.State.NEGOTIATING;
         metrics.transport(new TransportView(state, selectedProtocol(), compactSelected, fieldsSelected, inlineFrames,
-            hits, full, misses, avoidedBytes));
+            hits, full, misses, avoidedBytes, codecChunks, codecOriginalBytes, codecEncodedBytes));
     }
     private void console(String message) {
         options.console().accept(listener.player.getScoreboardName() + ": " + message);
@@ -339,6 +349,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             full++;
             publishTransport();
             recordFullChunk(reason, copy);
+            if (chunkCodec && !passingBundle && encodeChunk(copy, promise)) { source.release(); return; }
         }
         enqueue(ctx, type, copy, source, promise);
     }
@@ -467,6 +478,46 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         });
         return null;
     }
+    /**
+     * Sends the chunk as a neb:chunk_v2 frame (x, z, body hash, minimum build height, coded body) when the
+     * lossless codec can represent it. The client rebuilds the exact vanilla bytes and checks the hash; a
+     * mismatch there takes the normal neb:chunk_request recovery, which sends the ordinary packet.
+     */
+    private boolean encodeChunk(ByteBuf packetBody, ChannelPromise promise) {
+        if (transitioning || packetBody.readableBytes() <= 8) return false;
+        int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
+        byte[] snapshot = new byte[packetBody.readableBytes() - 8];
+        packetBody.getBytes(start + 8, snapshot);
+        long hash = snapshotHash(snapshot);
+        if (suppressed.contains(hash)) return false;
+        long position = ((long) z << 32) | (x & 0xffffffffL);
+        if (references.size() >= 4096 && !references.containsKey(position)) return false;
+        var support = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get();
+        if (support == null) return false;
+        int minY = world.getMinY();
+        byte[] encoded;
+        try { encoded = support.encode(snapshot, hash, minY); }
+        catch (RuntimeException failure) { return false; }
+        if (encoded == null) return false;
+        FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(encoded.length + 32));
+        byte[] bytes;
+        try {
+            frame.writeInt(x); frame.writeInt(z); frame.writeLong(hash);
+            frame.writeVarInt((minY << 1) ^ (minY >> 31));
+            frame.writeBytes(encoded);
+            bytes = new byte[frame.readableBytes()]; frame.readBytes(bytes);
+        } finally { frame.release(); }
+        references.put(position, new Reference(world, hash)); // lets neb:chunk_request recover it
+        inlineFramesSent++;
+        enqueue("neb:chunk_v2", bytes, promise);
+        codecChunks++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
+        publishTransport();
+        if (options.chunkDetails()) networkLog("chunk_codec", false, out -> {
+            out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
+            out.addProperty("body_bytes", snapshot.length); out.addProperty("encoded_bytes", encoded.length);
+        });
+        return true;
+    }
     public static long snapshotHash(byte[] bytes) {
         try { return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes)).getLong(); }
         catch (NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
@@ -556,7 +607,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     publishTransport();
                     console("compression active (protocol " + selectedProtocol()
                         + (compactSelected ? ", compact headers" : "") + (fieldsSelected ? ", field codec" : "")
-                        + (inlineFrames ? ", inline frames" : "")
+                        + (inlineFrames ? ", inline frames" : "") + (chunkCodec ? ", chunk codec" : "")
                         + (bloom != null ? ", terrain cache manifest received" : ", no terrain cache manifest yet")
                         + (earlyCapable && initialWaitStarted != 0
                             ? String.format(Locale.ROOT, ", terrain held %.1f s", (System.nanoTime() - initialWaitStarted) / 1e9) : "")
@@ -566,6 +617,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                         out.addProperty("protocol", selectedProtocol()); out.addProperty("compact_headers", compactSelected);
                         out.addProperty("field_codec", fieldsSelected);
                         out.addProperty("inline_frames", inlineFrames);
+                        out.addProperty("chunk_codec", chunkCodec);
                         out.addProperty("aggregate_channel", aggregateChannel());
                         out.addProperty("early_transport_capable", earlyCapable);
                         out.addProperty("initial_terrain_queued_packets", initialTerrain.size());

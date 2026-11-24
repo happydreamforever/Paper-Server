@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 3
+config-version: 4
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -22,6 +22,10 @@ transport:
   # Send entity-spawn bundles, terrain cache references and keep-alives inside the compressed
   # batches instead of as separate packets. Used only with clients that support it (solecraft.10+).
   inline-frames: true
+  # Send terrain the client has not cached in a compact lossless coding of its block states and
+  # heightmaps (about 60% smaller before stream compression). Needs inline-frames and a client
+  # (solecraft.11+) built with the same model; others get ordinary chunk packets.
+  chunk-codec: true
 
 # Live traffic on the server console (meant for production).
 console:
