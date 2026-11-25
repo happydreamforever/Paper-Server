@@ -67,6 +67,7 @@ public final class BaselineWorld {
         String name = "neb_baseline";
         File folder = new File(Bukkit.getWorldContainer(), name);
         if (folder.exists()) deleteTree(folder);
+        seedFromMainWorld(plugin, folder);
         World world = new WorldCreator(name).seed(seed).environment(World.Environment.NORMAL)
             .type(org.bukkit.WorldType.NORMAL).generateStructures(structures).createWorld();
         if (world == null) throw new IllegalStateException("Could not create the baseline world");
@@ -74,6 +75,22 @@ public final class BaselineWorld {
         BaselineWorld created = new BaselineWorld(plugin, seed, world);
         instance = created;
         return created;
+    }
+
+    /**
+     * An initialized level.dat makes the server skip its spawn search, which can block the main thread for
+     * minutes on a slow machine; it also gives the baseline the real world's seed and generator settings.
+     */
+    private static void seedFromMainWorld(Plugin plugin, File folder) {
+        try {
+            File source = new File(Bukkit.getWorlds().get(0).getWorldFolder(), "level.dat");
+            if (!source.isFile()) return;
+            java.nio.file.Files.createDirectories(folder.toPath());
+            java.nio.file.Files.copy(source.toPath(), new File(folder, "level.dat").toPath());
+        } catch (java.io.IOException | RuntimeException failure) {
+            plugin.getLogger().warning("Baseline world will select its own spawn (slow): " + failure);
+            deleteTree(folder);
+        }
     }
 
     private BaselineWorld(Plugin plugin, long seed, World world) {
