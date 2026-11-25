@@ -147,7 +147,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                     int rx = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4);
                     int rz = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4);
                     baseline.enqueue(rx, rz);
-                    for (int d = 1; d <= 1; d++) for (int dz = -d; dz <= d; dz++) for (int dx = -d; dx <= d; dx++) if (dx != 0 || dz != 0) baseline.enqueue(rx + dx, rz + dz);
+                    for (int d = 1; d <= 2; d++) for (int dz = -d; dz <= d; dz++) for (int dx = -d; dx <= d; dx++) if (dx != 0 || dz != 0) baseline.enqueue(rx + dx, rz + dz);
                 }
             }, 40L, 40L);
         });
