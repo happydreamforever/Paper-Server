@@ -19,7 +19,7 @@ import java.util.Map;
  * fall back to the ordinary packet when that returns {@code null}.
  */
 public final class ChunkBodyCodec {
-    public static final int FORMAT = 3;
+    public static final int FORMAT = 4;
     static final int CELLS = 4096;
     private static final long SCALE = 1L << 30;
     private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
@@ -330,6 +330,31 @@ public final class ChunkBodyCodec {
         int prevTopId = -1;
         int[] prevSet = new int[0];
         int[] below;                // top layer of the previous section; null before the first
+        final Map<Long, Adaptive> adaptive = new HashMap<>();
+    }
+
+    /** What this chunk has shown so far in one context; blended into the shared prior while coding. */
+    static final class Adaptive {
+        final Map<Integer, Integer> counts = new HashMap<>();
+        int total;
+        void add(int id) { counts.merge(id, 1, Integer::sum); total++; }
+    }
+
+    static final int ADAPT_K = 24;
+
+    /** Prior table blended with what the chunk has shown in the same context. */
+    private static Freqs blend(Freqs base, int[] set, Adaptive seen) {
+        if (seen == null || seen.total == 0) return base;
+        int m = set.length;
+        long k = ADAPT_K, n = seen.total;
+        int[] f = new int[m];
+        long room = 65536 - m;
+        for (int s = 0; s < m; s++) {
+            Integer c = seen.counts.get(set[s]);
+            long mixed = k * base.f[s] + (c == null ? 0 : c) * 65536L;
+            f[s] = 1 + (int) (mixed * room / ((k + n) * 65536L));
+        }
+        return new Freqs(f);
     }
 
     static int[] sortedDistinct(int[] cells) {
@@ -636,8 +661,11 @@ public final class ChunkBodyCodec {
             long key = key3(yc, below, west, north);
             Freqs table = memo.get(key);
             if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
+            Adaptive seen = state.adaptive.get(key);
+            table = blend(table, set, seen);
             int symbol = Arrays.binarySearch(set, cells[i]);
             coder.encode(table.cum[symbol], table.f[symbol], table.total);
+            state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
         }
     }
 
@@ -654,11 +682,14 @@ public final class ChunkBodyCodec {
             long key = key3(yc, below, west, north);
             Freqs table = memo.get(key);
             if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
+            Adaptive seen = state.adaptive.get(key);
+            table = blend(table, set, seen);
             int target = coder.target(table.total);
             int symbol = 0;
             while (symbol < m - 1 && table.cum[symbol + 1] <= target) symbol++;
             coder.update(table.cum[symbol], table.f[symbol]);
             cells[i] = set[symbol];
+            state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
         }
         return cells;
     }

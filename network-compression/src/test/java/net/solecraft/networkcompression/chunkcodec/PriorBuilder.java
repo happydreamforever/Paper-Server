@@ -11,6 +11,7 @@ final class PriorBuilder {
     private final long[] presentAfterPresent = new long[1 << 15], presentAfterAbsent = new long[1 << 15], belowPresent = new long[1 << 15];
     private long modelledSections;
     int minCount3 = 3;
+
     private final Map<Long, int[]> light = new HashMap<>();
     int minLight = 2;
 

@@ -97,7 +97,7 @@ class ChunkBodyCodecTest {
         System.out.println("capability " + name);
         assertTrue(name.startsWith(ChunkCodecSupport.CAPABILITY_PREFIX));
         assertEquals(ChunkCodecSupport.CAPABILITY_PREFIX.length() + 16, name.length());
-        assertEquals("neb:chunk_codec_v1/0d775cf3523c9eed", name, "the client test pins the same name");
+        assertEquals("neb:chunk_codec_v1/c4d5d936ed0c072f", name, "the client test pins the same name");
         assertEquals(name, ChunkCodecSupport.load(info).capability());
     }
 

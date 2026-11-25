@@ -30,7 +30,8 @@ public final class ChunkCodecBench {
         }
         int minY = -64;
         List<byte[]> train = new ArrayList<>(), test = new ArrayList<>();
-        for (int i = 0; i < chunks.size(); i++) (i % 2 == 0 ? train : test).add(chunks.get(i));
+        int stride = Integer.getInteger("train.stride", 1);
+        for (int i = 0; i < chunks.size(); i++) { if (i % 2 == 0) { if ((i / 2) % stride == 0) train.add(chunks.get(i)); } else test.add(chunks.get(i)); }
         evaluate("half/half (train on even chunks, test on odd)", train, test, minY);
         if (write != null) {
             PriorBuilder all = new PriorBuilder();
