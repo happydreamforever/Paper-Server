@@ -59,7 +59,14 @@ public final class BaselineWorld {
 
     public static BaselineWorld get() { return instance; }
 
-    public static void shutdown() { instance = null; }
+    /** Drops the world without saving: its chunks are throwaway and saving them delays server stop. */
+    public static void shutdown() {
+        BaselineWorld current = instance;
+        instance = null;
+        if (current != null) {
+            try { Bukkit.unloadWorld(current.world, false); } catch (RuntimeException ignored) { }
+        }
+    }
 
     public static long regionKey(int regionX, int regionZ) { return ((long) regionZ << 32) | (regionX & 0xffffffffL); }
 

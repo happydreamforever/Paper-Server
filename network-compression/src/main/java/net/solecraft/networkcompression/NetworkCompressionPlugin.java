@@ -89,7 +89,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         if (getServer().getPluginManager().isPluginEnabled("ByteCounter")) {
             getLogger().info("ByteCounter is also installed; it supplies separate diagnostic measurements.");
         }
-        if (transportEnabled && settings.chunkCodec() && getConfig().getBoolean("transport.baseline", false)) startBaseline();
+        if (transportEnabled && settings.chunkCodec() && getConfig().getBoolean("transport.baseline", true)) startBaseline();
         if (transportEnabled) getServer().getOnlinePlayers().forEach(this::attach);
         getLogger().info("NEB transport=" + transportEnabled + " (Zstd 1.5.7-6 bundled, protocols 1/2/3; vanilla clients use normal packets)"
             + "; batch=" + settings.batchWaitMillis() + "ms; inline-frames=" + (settings.inlineFrames() ? "on" : "off")
@@ -132,6 +132,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         getServer().getScheduler().runTask(this, () -> {
             try {
                 var overworld = ((CraftWorld) getServer().getWorlds().get(0)).getHandle();
+                if (overworld.paperConfig().anticheat.antiXray.enabled) {
+                    getLogger().warning("Baseline terrain prediction is off: anti-xray is enabled and the baseline reveals the world seed.");
+                    return;
+                }
                 boolean structures = overworld.getServer().getWorldData().worldGenOptions().generateStructures();
                 net.solecraft.networkcompression.baseline.BaselineWorld.create(this, overworld.getSeed(), structures);
             } catch (RuntimeException | LinkageError failure) {
@@ -143,6 +147,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                 var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
                 if (baseline == null) return;
                 for (Player player : getServer().getOnlinePlayers()) {
+                    var connection = connections.get(player.getUniqueId());
+                    if (connection == null || !connection.baselineOffered()) continue;
                     if (player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL || player.getWorld().getName().equals("neb_baseline")) continue;
                     int rx = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4);
                     int rz = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4);

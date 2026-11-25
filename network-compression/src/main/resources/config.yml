@@ -14,7 +14,7 @@ transport:
   # Hold the first terrain until the client's compressed transport is ready.
   early-terrain-gate: true
   # Stop waiting and send held terrain after this many ms. 1000-60000.
-  initial-terrain-wait-ms: 15000
+  initial-terrain-wait-ms: 45000
   # Protocol 2: 5-byte aggregate channel name ("neb:a") instead of 29 bytes.
   compact-headers: true
   # Protocol 3: compact keep-alive/tick frames and lossless entity repeats. Needs compact-headers.
@@ -26,11 +26,11 @@ transport:
   # heightmaps (about 60% smaller before stream compression). Needs inline-frames and a client
   # (solecraft.11+) built with the same model; others get ordinary chunk packets.
   chunk-codec: true
-  # EXPERIMENTAL. Also generate a second world with this world's seed and send chunks as their
-  # differences from what a capable client generates itself. Reveals the world seed to those
-  # clients (ore positions follow from it, so do not use with anti-xray), and costs server CPU/disk
-  # for the 'neb_baseline' world. Needs chunk-codec.
-  baseline: false
+  # Also generate a second world ('neb_baseline') with this world's seed and send chunks as their
+  # differences from what a capable client (solecraft.20+) generates itself in the background.
+  # Reveals the world seed to those clients, so it switches itself off when anti-xray is enabled.
+  # Costs some server CPU and disk; needs chunk-codec. Set false to disable.
+  baseline: true
 
 # Live traffic on the server console (meant for production).
 console:

@@ -122,7 +122,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** The client also generates the baseline world; regions it reports ready may be coded against it. */
     private boolean baselineOffered;
     private final java.util.Set<Long> readyRegions = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private long baselineChunks, baselineEncodedBytes, baselinePlainBytes;
+    private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes;
+    public boolean baselineOffered() { return baselineOffered; }
     private long inlineFramesSent;
     private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
     private long entityDeltaFrames, fieldInputBytesAvoided;
@@ -525,6 +526,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         }
         if (encoded == null) return false;
         if (usedBaseline) { baselineChunks++; baselineEncodedBytes += encoded.length; }
+        else { plainCodedChunks++; plainCodedBytes += encoded.length; }
         final int sentLength = encoded.length; final boolean sentBaseline = usedBaseline;
         FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(encoded.length + 32));
         byte[] bytes;
@@ -869,6 +871,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private void cleanup() {
         if (closed) return;
         logSummary("neb_closed");
+        if (baselineOffered) {
+            console("baseline: " + baselineChunks + " chunks coded against the client's own terrain"
+                + (baselineChunks > 0 ? " (avg " + baselineEncodedBytes / baselineChunks + " B)" : "")
+                + ", " + plainCodedChunks + " coded without it"
+                + (plainCodedChunks > 0 ? " (avg " + plainCodedBytes / plainCodedChunks + " B)" : "")
+                + ", client held " + readyRegions.size() + " regions at the end");
+        }
         closed = true; enabled = false;
         if (initialTerrainTimeout != null) initialTerrainTimeout.cancel(false);
         while (!initialTerrain.isEmpty()) {

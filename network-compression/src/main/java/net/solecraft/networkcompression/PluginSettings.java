@@ -24,7 +24,7 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             config.getBoolean("transport.enabled", true),
             clamp(config.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS), 1, 250),
             config.getBoolean("transport.early-terrain-gate", true),
-            clamp(config.getInt("transport.initial-terrain-wait-ms", 15000), 1000, 60000),
+            clamp(initialWait(config.getInt("transport.initial-terrain-wait-ms", 45000)), 1000, 60000),
             config.getBoolean("transport.compact-headers", true),
             config.getBoolean("transport.field-codec", true),
             config.getBoolean("transport.inline-frames", true),
@@ -108,6 +108,9 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         to.set(toKey, value);
         if (!fromKey.equals(toKey)) notes.add(fromKey + " -> " + toKey + " = " + value);
     }
+
+    /** The old default (15 s) released plain terrain to slow phones that had already advertised NEB. */
+    private static int initialWait(int configured) { return configured == 15000 ? 45000 : configured; }
 
     private static int clamp(int value, int min, int max) {
         return Math.max(min, Math.min(max, value));
