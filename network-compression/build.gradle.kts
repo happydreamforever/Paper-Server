@@ -1,6 +1,6 @@
 import org.gradle.kotlin.dsl.support.serviceOf
 
-version = "1.6.2"
+version = "1.6.3"
 
 val mockitoAgent = configurations.create("mockitoAgent")
 // Runtime libraries packed into the plugin JAR, so a server needs exactly one file and
