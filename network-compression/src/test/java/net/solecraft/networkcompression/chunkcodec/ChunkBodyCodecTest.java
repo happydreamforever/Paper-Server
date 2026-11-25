@@ -57,6 +57,56 @@ class ChunkBodyCodecTest {
         return n;
     }
 
+    /** Both repositories build the same baseline from a fixture, so the client can decode the server's golden file. */
+    static int[][] goldenBaseline(byte[] body) {
+        Random random = new Random(11);
+        ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
+        int[][] baseline = new int[parsed.sections.size()][];
+        for (int i = 0; i < baseline.length; i++) {
+            int[] cells = parsed.sections.get(i).cells;
+            if (cells == null || i % 7 == 3) continue;
+            baseline[i] = cells.clone();
+            int[] set = ChunkBodyCodec.sortedDistinct(cells);
+            for (int k = 0; k < 40 && set.length > 1; k++) baseline[i][random.nextInt(4096)] = set[random.nextInt(set.length)];
+        }
+        return baseline;
+    }
+
+    @Test void baselineGoldenIsStable() throws Exception {
+        byte[] encoded = codec.encodeVerified(fixtures.get(0), MIN_Y, goldenBaseline(fixtures.get(0)));
+        assertNotNull(encoded);
+        String write = System.getProperty("neb.codec.writeGolden");
+        if (write != null) { Files.write(Path.of(write, "chunk-0.benc"), encoded); return; }
+        try (InputStream in = ChunkBodyCodecTest.class.getResourceAsStream("/net/solecraft/networkcompression/chunkcodec/chunk-0.benc")) {
+            assertNotNull(in, "golden baseline encoding");
+            assertArrayEquals(in.readAllBytes(), encoded);
+        }
+    }
+
+    @Test void baselinePredictionRoundTripsAndShrinks() {
+        Random random = new Random(11);
+        long plain = 0, predicted = 0;
+        for (byte[] body : fixtures) {
+            ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
+            int[][] baseline = new int[parsed.sections.size()][];
+            for (int i = 0; i < baseline.length; i++) {
+                int[] cells = parsed.sections.get(i).cells;
+                if (cells == null) continue;
+                baseline[i] = cells.clone();
+                if (i % 7 == 3) { baseline[i] = null; continue; } // a section the client does not have
+                int[] set = ChunkBodyCodec.sortedDistinct(cells);
+                for (int k = 0; k < 3 && set.length > 1; k++) baseline[i][random.nextInt(4096)] = set[random.nextInt(set.length)];
+            }
+            byte[] base = codec.encodeVerified(body, MIN_Y, baseline);
+            assertNotNull(base);
+            assertArrayEquals(body, codec.decode(base, MIN_Y, baseline));
+            assertThrows(RuntimeException.class, () -> codec.decode(base, MIN_Y)); // marker differs without a baseline
+            plain += codec.encodeVerified(body, MIN_Y).length; predicted += base.length;
+        }
+        System.out.println("baseline: " + plain + " -> " + predicted + " bytes over " + fixtures.size() + " chunks");
+        assertTrue(predicted < plain * 0.6, "baseline coding " + predicted + " of " + plain);
+    }
+
     @Test void lightIsCodedNotCarriedVerbatim() {
         for (byte[] body : fixtures) {
             ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);

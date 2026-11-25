@@ -67,6 +67,30 @@ public final class ChunkCodecSupport {
     /** Channel clients advertise (in minecraft:register) when they can decode this exact codec. */
     public String capability() { return capability; }
 
+    /** Capability prefix of the baseline (client-side world generation) coding; the name adds a digest of the codec and the game version. */
+    public static final String BASELINE_PREFIX = "neb:baseline_v1/";
+
+    /** Channel clients advertise when they also generate the same baseline world; it changes with the codec or Minecraft version. */
+    public String baselineCapability() {
+        try {
+            MessageDigest sha = MessageDigest.getInstance("SHA-256");
+            sha.update(capability.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            sha.update((byte) ChunkBodyCodec.BASELINE_FORMAT);
+            sha.update(BASELINE_GENERATOR.getBytes(java.nio.charset.StandardCharsets.UTF_8));
+            return BASELINE_PREFIX + HexFormat.of().formatHex(Arrays.copyOf(sha.digest(), 8));
+        } catch (java.security.NoSuchAlgorithmException impossible) { throw new AssertionError(impossible); }
+    }
+
+    /** Bump when generation order or region layout changes; both ends hash it into the capability. */
+    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-ring1/v1";
+
+    /** Encodes against {@code baseline} (per-section block-state ids), verified; null when it cannot be coded. */
+    public byte[] encodeWithBaseline(byte[] body, int minY, int[][] baseline) {
+        return codec.encodeVerified(body, minY, baseline);
+    }
+
+    public byte[] decode(byte[] encoded, int minY, int[][] baseline) { return codec.decode(encoded, minY, baseline); }
+
     /** Inverse of {@link #encode}; used by tests and diagnostics. */
     public byte[] decode(byte[] encoded, int minY) { return codec.decode(encoded, minY); }
 

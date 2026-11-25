@@ -25,6 +25,7 @@ import net.solecraft.networkcompression.transport.wire.NebCompression;
 import org.bukkit.command.Command;
 import org.bukkit.command.CommandSender;
 import org.bukkit.configuration.file.YamlConfiguration;
+import org.bukkit.craftbukkit.CraftWorld;
 import org.bukkit.craftbukkit.entity.CraftPlayer;
 import org.bukkit.entity.Player;
 import org.bukkit.event.EventHandler;
@@ -88,6 +89,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         if (getServer().getPluginManager().isPluginEnabled("ByteCounter")) {
             getLogger().info("ByteCounter is also installed; it supplies separate diagnostic measurements.");
         }
+        if (transportEnabled && settings.chunkCodec() && getConfig().getBoolean("transport.baseline", false)) startBaseline();
         if (transportEnabled) getServer().getOnlinePlayers().forEach(this::attach);
         getLogger().info("NEB transport=" + transportEnabled + " (Zstd 1.5.7-6 bundled, protocols 1/2/3; vanilla clients use normal packets)"
             + "; batch=" + settings.batchWaitMillis() + "ms; inline-frames=" + (settings.inlineFrames() ? "on" : "off")
@@ -125,6 +127,32 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         notes.forEach(note -> getLogger().warning("  " + note));
     }
 
+    /** Creates the baseline world on the first tick (worlds are not yet loaded during onEnable) and keeps regions near players generated. */
+    private void startBaseline() {
+        getServer().getScheduler().runTask(this, () -> {
+            try {
+                var overworld = ((CraftWorld) getServer().getWorlds().get(0)).getHandle();
+                boolean structures = overworld.getServer().getWorldData().worldGenOptions().generateStructures();
+                net.solecraft.networkcompression.baseline.BaselineWorld.create(this, overworld.getSeed(), structures);
+            } catch (RuntimeException | LinkageError failure) {
+                getLogger().severe("Baseline world unavailable; terrain coding continues without it: " + failure);
+                return;
+            }
+            getLogger().info("Baseline terrain prediction on (seed is sent to capable clients).");
+            getServer().getScheduler().runTaskTimer(this, () -> {
+                var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+                if (baseline == null) return;
+                for (Player player : getServer().getOnlinePlayers()) {
+                    if (player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL || player.getWorld().getName().equals("neb_baseline")) continue;
+                    int rx = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4);
+                    int rz = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4);
+                    baseline.enqueue(rx, rz);
+                    for (int d = 1; d <= 1; d++) for (int dz = -d; dz <= d; dz++) for (int dx = -d; dx <= d; dx++) if (dx != 0 || dz != 0) baseline.enqueue(rx + dx, rz + dz);
+                }
+            }, 40L, 40L);
+        });
+    }
+
     private void attach(Player player) {
         if (!transportEnabled || !player.isOnline()) return;
         var listener = ((CraftPlayer) player).getHandle().connection;
@@ -144,8 +172,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             && player.getListeningPluginChannels().contains(NebPaperConnection.INLINE_CAPABILITY);
         var codecSupport = settings.chunkCodec() && inlineCapable ? net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get() : null;
         boolean chunkCodecCapable = codecSupport != null && player.getListeningPluginChannels().contains(codecSupport.capability());
+        boolean baselineCapable = chunkCodecCapable && net.solecraft.networkcompression.baseline.BaselineWorld.get() != null
+            && player.getListeningPluginChannels().contains(codecSupport.baselineCapability());
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
-            fieldCapable, inlineCapable, chunkCodecCapable);
+            fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable);
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 
@@ -202,6 +232,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                 if (selected.isEmpty()) sender.sendMessage("No metered players online.");
                 for (ConnectionMetrics metrics : selected) TrafficFormat.statsLines(metrics, metrics.snapshot()).forEach(sender::sendMessage);
             }
+            case "baseline" -> {
+                var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+                sender.sendMessage(baseline == null ? "Baseline terrain prediction is off." : baseline.status());
+            }
             case "watch" -> {
                 if (args.length > 1) return false;
                 sender.sendMessage(reporter.toggleWatch(sender)
@@ -214,7 +248,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
 
     @Override public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (!sender.hasPermission("solecraft.networkcompression.admin")) return List.of();
-        if (args.length == 1) return List.of("status", "stats", "watch").stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
+        if (args.length == 1) return List.of("status", "stats", "watch", "baseline").stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
         if (args.length == 2 && args[0].equalsIgnoreCase("stats")) {
             return getServer().getOnlinePlayers().stream().map(Player::getName)
                 .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))).toList();
@@ -225,6 +259,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
     @Override public void onDisable() {
         connections.values().forEach(NebPaperConnection::close);
         connections.clear();
+        net.solecraft.networkcompression.baseline.BaselineWorld.shutdown();
         if (reporter != null) reporter.close();
         if (traffic != null) traffic.close();
         debugLog.close();

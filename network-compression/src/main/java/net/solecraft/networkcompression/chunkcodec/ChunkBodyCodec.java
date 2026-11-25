@@ -20,6 +20,8 @@ import java.util.Map;
  */
 public final class ChunkBodyCodec {
     public static final int FORMAT = 4;
+    /** Stream marker for chunks coded against a baseline (the phone's own world generation). */
+    public static final int BASELINE_FORMAT = 5;
     static final int CELLS = 4096;
     private static final long SCALE = 1L << 30;
     private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
@@ -330,6 +332,8 @@ public final class ChunkBodyCodec {
         int prevTopId = -1;
         int[] prevSet = new int[0];
         int[] below;                // top layer of the previous section; null before the first
+        // baseline hit/miss statistics, by whether the previous cell missed: misses seen, cells seen
+        final int[] baseMiss = {1, 1}, baseSeen = {2000, 4};
         final Map<Long, Adaptive> adaptive = new HashMap<>();
     }
 
@@ -490,30 +494,35 @@ public final class ChunkBodyCodec {
     // ---- encoding ---------------------------------------------------------------------------
 
     /** Encodes {@code body}, or returns null when it is not a chunk body this codec understands. */
-    public byte[] encode(byte[] body, int minY) {
+    public byte[] encode(byte[] body, int minY) { return encode(body, minY, null); }
+
+    /** As {@link #encode(byte[], int)}, predicting block states from {@code baseline} (per section, null entries allowed). */
+    public byte[] encode(byte[] body, int minY, int[][] baseline) {
         try {
-            return encodeChecked(body, minY);
+            return encodeChecked(body, minY, baseline);
         } catch (IllegalArgumentException | IndexOutOfBoundsException unsupported) {
             return null;
         }
     }
 
     /** Encodes, decodes the result again and returns it only when the round trip reproduces {@code body}. */
-    public byte[] encodeVerified(byte[] body, int minY) {
-        byte[] encoded = encode(body, minY);
+    public byte[] encodeVerified(byte[] body, int minY) { return encodeVerified(body, minY, null); }
+
+    public byte[] encodeVerified(byte[] body, int minY, int[][] baseline) {
+        byte[] encoded = encode(body, minY, baseline);
         if (encoded == null) return null;
         try {
-            return Arrays.equals(decode(encoded, minY), body) ? encoded : null;
+            return Arrays.equals(decode(encoded, minY, baseline), body) ? encoded : null;
         } catch (RuntimeException broken) {
             return null;
         }
     }
 
-    private byte[] encodeChecked(byte[] body, int minY) {
+    private byte[] encodeChecked(byte[] body, int minY, int[][] baseline) {
         Parsed parsed = parse(body);
         Out raw = new Out();
         RangeEncoder coder = new RangeEncoder();
-        raw.u8(FORMAT);
+        raw.u8(baseline != null ? BASELINE_FORMAT : FORMAT);
         boolean recomputed = heightmapsFollow(parsed, minY);
         raw.u8(recomputed ? 1 : 0);
         if (recomputed) {
@@ -533,8 +542,9 @@ public final class ChunkBodyCodec {
                 encodeUniform(coder, s.block.palette[0], state.prevTopId);
                 raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
             } else if (mode == MODE_MODELLED) {
-                encodePresence(coder, sortedDistinct(s.cells), state.prevSet);
-                encodeCells(coder, s.cells, state, index, minY);
+                int[] base = baselineFor(baseline, index);
+                encodePresence(coder, sortedDistinct(s.cells), base != null ? sortedDistinct(base) : state.prevSet);
+                encodeCells(coder, s.cells, state, index, minY, base);
                 int[] natural = firstAppearance(s.cells);
                 boolean ordered = natural != null && Arrays.equals(natural, s.block.palette);
                 encodeOrderedFlag(coder, ordered, state.prevOrdered);
@@ -648,47 +658,86 @@ public final class ChunkBodyCodec {
 
     private static int clamp(int p) { return Math.max(16, Math.min(65520, p)); }
 
-    private void encodeCells(RangeEncoder coder, int[] cells, State state, int sectionIndex, int minY) {
+    private static int[] baselineFor(int[][] baseline, int index) {
+        if (baseline == null || index >= baseline.length) return null;
+        int[] b = baseline[index];
+        return b != null && b.length == CELLS ? b : null;
+    }
+
+    private static int missProbability(State state, int ctx) {
+        return clamp((int) ((long) state.baseMiss[ctx] * 65536 / state.baseSeen[ctx]));
+    }
+
+    private static void baselineSeen(State state, int ctx, boolean miss) {
+        if (++state.baseSeen[ctx] >= 1 << 20) { state.baseSeen[ctx] >>= 1; state.baseMiss[ctx] >>= 1; if (state.baseMiss[ctx] == 0) state.baseMiss[ctx] = 1; }
+        if (miss) state.baseMiss[ctx]++;
+    }
+
+    private void encodeCells(RangeEncoder coder, int[] cells, State state, int sectionIndex, int minY, int[] base) {
         int[] set = sortedDistinct(cells);
         int m = set.length;
         if (m <= 1) return;
         Map<Long, Freqs> memo = new HashMap<>();
+        int missed = 0;
         for (int i = 0; i < CELLS; i++) {
             int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
             int below = y > 0 ? cells[i - 256] : state.below != null ? state.below[i] : -1;
             int west = x > 0 ? cells[i - 1] : -2, north = z > 0 ? cells[i - 16] : -3;
             int yc = yClass(minY + sectionIndex * 16 + y, minY);
             long key = key3(yc, below, west, north);
-            Freqs table = memo.get(key);
-            if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
-            Adaptive seen = state.adaptive.get(key);
-            table = blend(table, set, seen);
-            int symbol = Arrays.binarySearch(set, cells[i]);
-            coder.encode(table.cum[symbol], table.f[symbol], table.total);
+            boolean predicted = base != null && Arrays.binarySearch(set, base[i]) >= 0;
+            boolean hit = false;
+            if (predicted) {
+                int miss = missProbability(state, missed);
+                hit = cells[i] == base[i];
+                if (hit) coder.encode(0, 65536 - miss, 65536); else coder.encode(65536 - miss, miss, 65536);
+                baselineSeen(state, missed, !hit);
+                missed = hit ? 0 : 1;
+            }
+            if (!hit) {
+                Freqs table = memo.get(key);
+                if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
+                table = blend(table, set, state.adaptive.get(key));
+                int symbol = Arrays.binarySearch(set, cells[i]);
+                coder.encode(table.cum[symbol], table.f[symbol], table.total);
+            }
             state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
         }
     }
 
-    private int[] decodeCells(RangeDecoder coder, int[] set, State state, int sectionIndex, int minY) {
+    private int[] decodeCells(RangeDecoder coder, int[] set, State state, int sectionIndex, int minY, int[] base) {
         int m = set.length;
         int[] cells = new int[CELLS];
         if (m == 1) { Arrays.fill(cells, set[0]); return cells; }
         Map<Long, Freqs> memo = new HashMap<>();
+        int missed = 0;
         for (int i = 0; i < CELLS; i++) {
             int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
             int below = y > 0 ? cells[i - 256] : state.below != null ? state.below[i] : -1;
             int west = x > 0 ? cells[i - 1] : -2, north = z > 0 ? cells[i - 16] : -3;
             int yc = yClass(minY + sectionIndex * 16 + y, minY);
             long key = key3(yc, below, west, north);
-            Freqs table = memo.get(key);
-            if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
-            Adaptive seen = state.adaptive.get(key);
-            table = blend(table, set, seen);
-            int target = coder.target(table.total);
-            int symbol = 0;
-            while (symbol < m - 1 && table.cum[symbol + 1] <= target) symbol++;
-            coder.update(table.cum[symbol], table.f[symbol]);
-            cells[i] = set[symbol];
+            boolean predicted = base != null && Arrays.binarySearch(set, base[i]) >= 0;
+            boolean hit = false;
+            if (predicted) {
+                int miss = missProbability(state, missed);
+                int target = coder.target(65536);
+                hit = target < 65536 - miss;
+                if (hit) coder.update(0, 65536 - miss); else coder.update(65536 - miss, miss);
+                baselineSeen(state, missed, !hit);
+                missed = hit ? 0 : 1;
+            }
+            if (hit) cells[i] = base[i];
+            else {
+                Freqs table = memo.get(key);
+                if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
+                table = blend(table, set, state.adaptive.get(key));
+                int target = coder.target(table.total);
+                int symbol = 0;
+                while (symbol < m - 1 && table.cum[symbol + 1] <= target) symbol++;
+                coder.update(table.cum[symbol], table.f[symbol]);
+                cells[i] = set[symbol];
+            }
             state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
         }
         return cells;
@@ -736,14 +785,16 @@ public final class ChunkBodyCodec {
 
     // ---- decoding ---------------------------------------------------------------------------
 
-    public byte[] decode(byte[] encoded, int minY) {
+    public byte[] decode(byte[] encoded, int minY) { return decode(encoded, minY, null); }
+
+    public byte[] decode(byte[] encoded, int minY, int[][] baseline) {
         Reader head = new Reader(encoded, 0, encoded.length);
         int rawLength = head.varint();
         int rawStart = head.p;
         if (rawLength < 0 || rawLength > encoded.length - rawStart) throw new IllegalArgumentException("raw length");
         Reader raw = new Reader(encoded, rawStart, rawStart + rawLength);
         RangeDecoder coder = new RangeDecoder(encoded, rawStart + rawLength, encoded.length);
-        if (raw.u8() != FORMAT) throw new IllegalArgumentException("format");
+        if (raw.u8() != (baseline != null ? BASELINE_FORMAT : FORMAT)) throw new IllegalArgumentException("format");
         boolean recomputed = raw.u8() == 1;
         int hmCount = 0;
         int[] hmTypes = null;
@@ -781,9 +832,10 @@ public final class ChunkBodyCodec {
                 cells = new int[CELLS];
                 Arrays.fill(cells, id);
             } else if (mode == MODE_MODELLED) {
-                int[] set = decodePresence(coder, state.prevSet);
+                int[] base = baselineFor(baseline, index);
+                int[] set = decodePresence(coder, base != null ? sortedDistinct(base) : state.prevSet);
                 if (set.length == 0) throw new IllegalArgumentException("empty palette");
-                cells = decodeCells(coder, set, state, index, minY);
+                cells = decodeCells(coder, set, state, index, minY, base);
                 boolean ordered = decodeOrderedFlag(coder, state.prevOrdered);
                 int[] palette = ordered ? firstAppearance(cells) : decodePaletteLayout(coder, cells);
                 state.prevOrdered = ordered ? 1 : 0;

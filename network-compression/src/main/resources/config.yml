@@ -26,6 +26,11 @@ transport:
   # heightmaps (about 60% smaller before stream compression). Needs inline-frames and a client
   # (solecraft.11+) built with the same model; others get ordinary chunk packets.
   chunk-codec: true
+  # EXPERIMENTAL. Also generate a second world with this world's seed and send chunks as their
+  # differences from what a capable client generates itself. Reveals the world seed to those
+  # clients (ore positions follow from it, so do not use with anti-xray), and costs server CPU/disk
+  # for the 'neb_baseline' world. Needs chunk-codec.
+  baseline: false
 
 # Live traffic on the server console (meant for production).
 console:

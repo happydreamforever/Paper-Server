@@ -119,6 +119,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** The client decodes neb:chunk_v2 frames (same prior and block registry as this server). */
     private boolean chunkCodec;
     private long codecChunks, codecOriginalBytes, codecEncodedBytes;
+    /** The client also generates the baseline world; regions it reports ready may be coded against it. */
+    private boolean baselineOffered;
+    private final java.util.Set<Long> readyRegions = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private long baselineChunks, baselineEncodedBytes, baselinePlainBytes;
     private long inlineFramesSent;
     private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
     private long entityDeltaFrames, fieldInputBytesAvoided;
@@ -178,6 +182,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
                                              boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
                                              boolean chunkCodecCapable) {
+        return install(listener, options, earlyCapable, compactCapable, fieldCapable, inlineCapable, chunkCodecCapable, false);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
+                                             boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
+                                             boolean chunkCodecCapable, boolean baselineCapable) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
         handler.earlyCapable = earlyCapable;
@@ -185,6 +194,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.fieldsOffered = compactCapable && fieldCapable;
         handler.inlineFrames = inlineCapable;
         handler.chunkCodec = inlineCapable && chunkCodecCapable;
+        handler.baselineOffered = handler.chunkCodec && baselineCapable;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -198,6 +208,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             handler.sendPayload("minecraft:register", out -> {
                 String channels = String.join("\0", NebIndex.PAYLOADS);
                 if (compactCapable) channels += "\0" + COMPACT_AGGREGATE;
+                if (handler.baselineOffered) channels += "\0neb:baseline_ready";
                 out.writeBytes(channels.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             });
             handler.sendPayload(HELLO, out -> { out.writeVarInt(handler.fieldsOffered ? 3 : compactCapable ? 2 : 1); out.writeLong(handler.nonce); out.writeBoolean(false); out.writeUtf(handler.serverId, 128); });
@@ -495,10 +506,26 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         var support = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get();
         if (support == null) return false;
         int minY = world.getMinY();
-        byte[] encoded;
-        try { encoded = support.encode(snapshot, hash, minY); }
-        catch (RuntimeException failure) { return false; }
+        byte[] encoded = null;
+        boolean usedBaseline = false;
+        var baselineWorld = baselineOffered && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
+            ? net.solecraft.networkcompression.baseline.BaselineWorld.get() : null;
+        if (baselineWorld != null && baselineWorld.minY() == minY && readyRegions.contains(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
+                net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(x), net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(z)))) {
+            int[][] baseline = baselineWorld.cells(x, z);
+            if (baseline != null) {
+                try { encoded = support.encodeWithBaseline(snapshot, minY, baseline); }
+                catch (RuntimeException failure) { encoded = null; }
+                usedBaseline = encoded != null;
+            }
+        }
+        if (encoded == null) {
+            try { encoded = support.encode(snapshot, hash, minY); }
+            catch (RuntimeException failure) { return false; }
+        }
         if (encoded == null) return false;
+        if (usedBaseline) { baselineChunks++; baselineEncodedBytes += encoded.length; }
+        final int sentLength = encoded.length; final boolean sentBaseline = usedBaseline;
         FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(encoded.length + 32));
         byte[] bytes;
         try {
@@ -514,9 +541,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_codec", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
-            out.addProperty("body_bytes", snapshot.length); out.addProperty("encoded_bytes", encoded.length);
+            out.addProperty("body_bytes", snapshot.length); out.addProperty("encoded_bytes", sentLength); out.addProperty("baseline", sentBaseline);
         });
         return true;
+    }
+    private void sendBaselineHello() {
+        if (!baselineOffered) return;
+        var baselineWorld = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+        if (baselineWorld == null) return;
+        sendPayload("neb:baseline_hello", out -> { out.writeLong(baselineWorld.seed()); out.writeBoolean(true); });
     }
     public static long snapshotHash(byte[] bytes) {
         try { return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes)).getLong(); }
@@ -628,6 +661,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                             out.addProperty("framed_game_rx_bytes_at_activation", checkpoint.rxBytes());
                         }
                     });
+                    sendBaselineHello();
                     if (earlyCapable) {
                         releaseInitialTerrain("transport_ready");
                         context.flush();
@@ -655,6 +689,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 inboundBatches++;
             } else if (type.equals(COMPACT_AGGREGATE)) {
                 throw new DecoderException("Compact aggregate before negotiation/ACK");
+            } else if (enabled && baselineOffered && type.equals("neb:baseline_ready")) {
+                int count = data.readVarInt();
+                if (count < 0 || count > 64 || data.readableBytes() != count * 8) throw new DecoderException("Invalid baseline report");
+                readyRegions.clear(); // each report lists every region the client holds now
+                for (int i = 0; i < count; i++) {
+                    int rx = data.readInt(), rz = data.readInt();
+                    if (readyRegions.size() < 4096) readyRegions.add(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(rx, rz));
+                }
             } else if (enabled && type.equals("neb:chunk_request")) {
                 if (++requests > 256) throw new DecoderException("NEB cache miss budget exceeded");
                 int x = data.readInt(), z = data.readInt(); requireEnd(data); recover(x, z);
