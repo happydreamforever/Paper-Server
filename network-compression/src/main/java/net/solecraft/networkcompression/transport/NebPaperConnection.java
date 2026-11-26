@@ -121,8 +121,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private long codecChunks, codecOriginalBytes, codecEncodedBytes;
     /** The client also generates the baseline world; regions it reports ready may be coded against it. */
     private boolean baselineOffered;
-    private final java.util.Set<Long> readyRegions = java.util.concurrent.ConcurrentHashMap.newKeySet();
-    private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes;
+    /** Regions the client holds, each with a fingerprint of every baseline chunk as the client generated it. */
+    private final java.util.Map<Long, int[]> readyRegions = new java.util.concurrent.ConcurrentHashMap<>();
+    private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, baselineMismatches;
     public boolean baselineOffered() { return baselineOffered; }
     private long inlineFramesSent;
     private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
@@ -511,13 +512,19 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         boolean usedBaseline = false;
         var baselineWorld = baselineOffered && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
             ? net.solecraft.networkcompression.baseline.BaselineWorld.get() : null;
-        if (baselineWorld != null && baselineWorld.minY() == minY && readyRegions.contains(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
-                net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(x), net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(z)))) {
+        int[] clientHashes = baselineWorld == null || baselineWorld.minY() != minY ? null
+            : readyRegions.get(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
+                net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(x), net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(z)));
+        if (clientHashes != null) {
             int[][] baseline = baselineWorld.cells(x, z);
             if (baseline != null) {
-                try { encoded = support.encodeWithBaseline(snapshot, minY, baseline); }
-                catch (RuntimeException failure) { encoded = null; }
-                usedBaseline = encoded != null;
+                // The decoder needs exactly these cells; any difference would force a second, full send.
+                if (net.solecraft.networkcompression.baseline.BaselineWorld.fingerprint(baseline)
+                        == clientHashes[net.solecraft.networkcompression.baseline.BaselineWorld.slot(x, z)]) {
+                    try { encoded = support.encodeWithBaseline(snapshot, minY, baseline); }
+                    catch (RuntimeException failure) { encoded = null; }
+                    usedBaseline = encoded != null;
+                } else baselineMismatches++;
             }
         }
         if (encoded == null) {
@@ -693,12 +700,21 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 throw new DecoderException("Compact aggregate before negotiation/ACK");
             } else if (enabled && baselineOffered && type.equals("neb:baseline_ready")) {
                 int count = data.readVarInt();
-                if (count < 0 || count > 64 || data.readableBytes() != count * 8) throw new DecoderException("Invalid baseline report");
-                readyRegions.clear(); // each report lists every region the client holds now
+                if (count < 0 || count > 64) throw new DecoderException("Invalid baseline report");
+                // Each report lists every region the client holds; fingerprints come only with a new one.
+                var held = new java.util.HashSet<Long>();
                 for (int i = 0; i < count; i++) {
                     int rx = data.readInt(), rz = data.readInt();
-                    if (readyRegions.size() < 4096) readyRegions.add(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(rx, rz));
+                    long key = net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(rx, rz);
+                    held.add(key);
+                    if (data.readBoolean()) {
+                        int[] hashes = new int[64];
+                        for (int slot = 0; slot < 64; slot++) hashes[slot] = data.readInt();
+                        readyRegions.put(key, hashes);
+                    }
                 }
+                requireEnd(data);
+                readyRegions.keySet().retainAll(held);
             } else if (enabled && type.equals("neb:chunk_request")) {
                 if (++requests > 256) throw new DecoderException("NEB cache miss budget exceeded");
                 int x = data.readInt(), z = data.readInt(); requireEnd(data); recover(x, z);
@@ -876,6 +892,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 + (baselineChunks > 0 ? " (avg " + baselineEncodedBytes / baselineChunks + " B)" : "")
                 + ", " + plainCodedChunks + " coded without it"
                 + (plainCodedChunks > 0 ? " (avg " + plainCodedBytes / plainCodedChunks + " B)" : "")
+                + ", " + baselineMismatches + " skipped because the client's terrain differed"
                 + ", client held " + readyRegions.size() + " regions at the end");
         }
         closed = true; enabled = false;

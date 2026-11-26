@@ -82,7 +82,7 @@ public final class ChunkCodecSupport {
     }
 
     /** Bump when generation order or region layout changes; both ends hash it into the capability. */
-    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-ring1/v2";
+    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-ring1/v3";
 
     /** Encodes against {@code baseline} (per-section block-state ids), verified; null when it cannot be coded. */
     public byte[] encodeWithBaseline(byte[] body, int minY, int[][] baseline) {

@@ -146,15 +146,27 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             getServer().getScheduler().runTaskTimer(this, () -> {
                 var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
                 if (baseline == null) return;
+                var players = new java.util.ArrayList<int[]>();
                 for (Player player : getServer().getOnlinePlayers()) {
                     var connection = connections.get(player.getUniqueId());
                     if (connection == null || !connection.baselineOffered()) continue;
                     if (player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL || player.getWorld().getName().equals("neb_baseline")) continue;
-                    int rx = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4);
-                    int rz = net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4);
-                    baseline.enqueue(rx, rz);
-                    for (int d = 1; d <= 2; d++) for (int dz = -d; dz <= d; dz++) for (int dx = -d; dx <= d; dx++) if (dx != 0 || dz != 0) baseline.enqueue(rx + dx, rz + dz);
+                    players.add(new int[] {
+                        net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4),
+                        net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4)});
                 }
+                if (players.isEmpty()) return;
+                // Every region within 2 of a player, nearest to any player first.
+                var wanted = new java.util.LinkedHashMap<Long, long[]>();
+                for (int[] p : players) for (int dz = -2; dz <= 2; dz++) for (int dx = -2; dx <= 2; dx++) {
+                    long key = net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(p[0] + dx, p[1] + dz);
+                    long distance = (long) dx * dx + (long) dz * dz;
+                    long[] known = wanted.get(key);
+                    if (known == null || distance < known[2]) wanted.put(key, new long[] {p[0] + dx, p[1] + dz, distance});
+                }
+                var ordered = new java.util.ArrayList<>(wanted.values());
+                ordered.sort(java.util.Comparator.comparingLong(region -> region[2]));
+                baseline.want(ordered);
             }, 40L, 40L);
         });
     }
