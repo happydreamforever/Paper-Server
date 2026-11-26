@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 6
+config-version: 7
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -42,6 +42,10 @@ transport:
   # Let capable clients write their movement packets compactly: positions rounded to less than a
   # millionth of a block, rotations to 1/64 degree. Needs field-codec.
   compact-movement: true
+  # How long (ms) a light update may wait to be sent together with others, which roughly halves what light
+  # updates cost. The client still lights its own block changes at once. 0-2000; 0 sends each on its own.
+  # Used with clients that support it (solecraft.30+).
+  light-batch-ms: 500
   # Most chunks per second sent to each player; 0 leaves Paper's own limit (75). Lower values keep joining,
   # teleporting and exploring within a small bandwidth budget, but terrain appears later: walking needs
   # about 3 chunks per second at view distance 4 or 5. Applies to every player, with or without the client mod.

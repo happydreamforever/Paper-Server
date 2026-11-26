@@ -2,14 +2,18 @@ package net.solecraft.networkcompression.baseline;
 
 import java.io.File;
 import java.util.ArrayDeque;
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.Executor;
 import java.util.concurrent.ForkJoinPool;
 import java.util.logging.Logger;
+import ca.spottedleaf.moonrise.patches.chunk_system.level.ChunkSystemServerLevel;
+import ca.spottedleaf.moonrise.patches.chunk_system.scheduling.NewChunkHolder;
 import io.netty.buffer.Unpooled;
 import net.minecraft.network.RegistryFriendlyByteBuf;
 import net.minecraft.network.protocol.game.ClientboundLevelChunkWithLightPacket;
@@ -31,14 +35,22 @@ import org.bukkit.plugin.Plugin;
  * a phone's own vanilla generation produces, so a chunk can be sent as its differences from this one.
  * <p>
  * Regions are 8x8 chunks on a grid fixed by the protocol (region r covers chunks 8r..8r+7). Each region is
- * generated in the stages the client uses (a 10x10 block to CARVERS, then FEATURES one chunk at a time in
- * row-major order, then FULL on the inner 8x8), because vanilla generation is only repeatable for a fixed
- * order of features. Only the regions clients ask for are generated, asynchronously, one region at a time.
+ * generated in the stages the client uses (a 10x10 block to CARVERS, then FEATURES on it, then FULL on the
+ * inner 8x8), with features in the client's row-major order wherever the order can show, because vanilla
+ * generation is only repeatable for a fixed order of features. A region starts from an empty world and its
+ * chunks are dropped afterwards, so it depends on nothing but the seed and its own place. Only the regions
+ * clients ask for are generated, asynchronously, one region at a time.
  */
 public final class BaselineWorld {
     public static final int REGION = 8;
     private static final Executor GENERATION = ForkJoinPool.commonPool();
     private static final int MIN_KEPT = 32, MAX_KEPT = 256, KEPT_PER_PLAYER = 20, MAX_QUEUE = 128;
+    /** Chunks of a region and its ring along one side. */
+    private static final int SIDE = REGION + 2;
+    /** Features write into the eight chunks around their own: chunks this far apart share nothing. */
+    private static final int APART = 3;
+    /** Paper unloads some chunks per call. Calls made per tick, and ticks after which chunks still loaded are left. */
+    private static final int CLEAR_CALLS = 32, CLEAR_TICKS = 40;
     private static final String NAME = "neb_baseline";
     private static volatile BaselineWorld instance;
 
@@ -54,6 +66,7 @@ public final class BaselineWorld {
     private final Set<Long> queued = new HashSet<>();
     private boolean running;
     private int kept = MIN_KEPT;
+    private boolean unclearedLogged;
     private long generated, generatedNanos;
 
     /** One generated region: per chunk (row-major in the region) its packet body, as a client receives it. */
@@ -88,6 +101,9 @@ public final class BaselineWorld {
         world.setAutoSave(false);
         BaselineWorld created = new BaselineWorld(plugin, seed, world);
         instance = created;
+        // Creating a world loads chunks around its spawn; no region may start from those.
+        synchronized (created) { created.running = true; }
+        created.clear(0);
         return created;
     }
 
@@ -148,7 +164,7 @@ public final class BaselineWorld {
      * Replaces the waiting regions with exactly these (most urgent first): a moving player must never wait behind
      * regions it has already left. A region that is being generated finishes first.
      */
-    public synchronized void want(java.util.List<long[]> regions) {
+    public synchronized void want(List<long[]> regions) {
         queue.clear(); queued.clear();
         for (long[] region : regions) {
             if (queue.size() >= MAX_QUEUE) break;
@@ -195,35 +211,91 @@ public final class BaselineWorld {
         Region region = new Region();
         ServerChunkCache source = level.getChunkSource();
         int x0 = rx * REGION, z0 = rz * REGION;
-        // Noise, surface and carvers of a chunk depend on nothing generated here, so all of them may run at
-        // once; features write into their neighbours and must follow the client's order, one chunk at a time.
-        var terrain = new java.util.ArrayList<CompletableFuture<?>>();
+        // Noise, surface and carvers of a chunk depend on nothing generated here, so all of them may run at once.
+        var terrain = new ArrayList<CompletableFuture<?>>();
         for (int z = z0 - 1; z <= z0 + REGION; z++) for (int x = x0 - 1; x <= x0 + REGION; x++) {
             terrain.add(step(CompletableFuture.completedFuture(null), source, x, z, ChunkStatus.CARVERS, null));
         }
-        CompletableFuture<?> chain = CompletableFuture.allOf(terrain.toArray(CompletableFuture<?>[]::new));
-        for (int z = z0 - 1; z <= z0 + REGION; z++) for (int x = x0 - 1; x <= x0 + REGION; x++) chain = step(chain, source, x, z, ChunkStatus.FEATURES, null);
-        for (int z = z0; z < z0 + REGION; z++) for (int x = x0; x < x0 + REGION; x++) chain = step(chain, source, x, z, ChunkStatus.FULL, null);
+        CompletableFuture<?> carved = all(terrain);
+        // Features of chunks near each other must run in the client's order, row by row; a chunk waits for the
+        // one before it in its row and for the last of the row above that it shares anything with.
+        var decorated = new CompletableFuture<?>[SIDE][SIDE];
+        for (int j = 0; j < SIDE; j++) {
+            for (int i = 0; i < SIDE; i++) {
+                CompletableFuture<?> before = i > 0 ? decorated[j][i - 1] : carved;
+                if (j > 0) before = CompletableFuture.allOf(before, decorated[j - 1][Math.min(SIDE - 1, i + APART - 1)]);
+                decorated[j][i] = step(before, source, x0 - 1 + i, z0 - 1 + j, ChunkStatus.FEATURES, null);
+            }
+        }
+        var full = new ArrayList<CompletableFuture<?>>();
+        for (int z = z0; z < z0 + REGION; z++) for (int x = x0; x < x0 + REGION; x++) {
+            full.add(step(decorated[SIDE - 1][SIDE - 1], source, x, z, ChunkStatus.FULL, null));
+        }
         // Serialize only once every inner chunk is complete, as the client does, so the light matches.
+        CompletableFuture<?> lit = all(full);
+        var bodies = new ArrayList<CompletableFuture<?>>();
         for (int z = z0; z < z0 + REGION; z++) {
             for (int x = x0; x < x0 + REGION; x++) {
                 int slot = (z - z0) * REGION + (x - x0);
-                chain = step(chain, source, x, z, ChunkStatus.FULL, chunk -> {
+                bodies.add(step(lit, source, x, z, ChunkStatus.FULL, chunk -> {
                     region.bodies[slot] = ChunkCodecSupport.get().canonical(serialize(level, chunk));
                     region.fingerprints[slot] = ChunkCodecSupport.fingerprint(region.bodies[slot]);
-                });
+                }));
             }
         }
-        chain.whenComplete((ok, failure) -> Bukkit.getScheduler().runTask(plugin, () -> {
+        all(bodies).whenComplete((ok, failure) -> Bukkit.getScheduler().runTask(plugin, () -> {
             synchronized (this) {
                 if (failure == null) {
                     ready.put(key, region);
                     generated++; generatedNanos += System.nanoTime() - started;
                     while (ready.size() > kept) { var it = ready.keySet().iterator(); it.next(); it.remove(); }
                 } else log.warning("Baseline region " + rx + "," + rz + " failed: " + failure);
-                startNext();
             }
+            clear(0);
         }));
+    }
+
+    private static CompletableFuture<?> all(List<CompletableFuture<?>> steps) {
+        return CompletableFuture.allOf(steps.toArray(CompletableFuture<?>[]::new));
+    }
+
+    /**
+     * Unloads every chunk of the baseline world without saving it, then starts the next region. A chunk kept
+     * from an earlier region would depend on when a side unloads and reloads it, which the two sides cannot do
+     * alike. It also keeps this world from growing: a world that does not save never unloads chunks by itself.
+     * Main thread.
+     */
+    private void clear(int tick) {
+        if (instance != this) return;
+        var chunks = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
+        if (chunks.size() > 0) {
+            for (org.bukkit.entity.Entity entity : world.getEntities()) entity.remove();
+            for (NewChunkHolder holder : chunks.getChunkHolders()) discard(holder.getCurrentChunk());
+            for (int call = 0, before = 0; call < CLEAR_CALLS && chunks.size() > 0 && chunks.size() != before; call++) {
+                before = chunks.size();
+                chunks.processUnloads();
+            }
+        }
+        if (chunks.size() > 0 && tick < CLEAR_TICKS) {
+            Bukkit.getScheduler().runTaskLater(plugin, () -> clear(tick + 1), 1L);
+            return;
+        }
+        synchronized (this) {
+            if (chunks.size() > 0 && !unclearedLogged) {
+                unclearedLogged = true;
+                log.warning(chunks.size() + " chunks of the baseline world stay loaded (held by another plugin?); "
+                    + "terrain near them may be predicted less well");
+            }
+            startNext();
+        }
+    }
+
+    /** Marks a chunk so that unloading it writes nothing. */
+    private static void discard(ChunkAccess chunk) {
+        if (chunk == null) return;
+        if (chunk instanceof ImposterProtoChunk imposter) chunk = imposter.getWrapped();
+        if (chunk instanceof LevelChunk full) full.mustNotSave = true;
+        chunk.tryMarkSaved();
     }
 
     private interface Extract { void accept(ChunkAccess chunk); }

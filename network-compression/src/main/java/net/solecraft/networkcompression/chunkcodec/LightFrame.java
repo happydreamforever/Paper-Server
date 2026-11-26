@@ -1,16 +1,22 @@
 package net.solecraft.networkcompression.chunkcodec;
 
+import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.List;
 
 /**
- * A light update coded as the cells that differ from the light the receiver already holds. A server resends
- * whole 2 KB light arrays when few or none of their 4096 values changed; both ends keep the last arrays, so
- * only the differences travel and the receiver rebuilds the complete update. Needs no shared tables: the
- * probabilities start fixed and adapt within one update. Server and client carry the same copy of this class.
+ * Light updates of several chunks coded together, each as the cells that differ from the light the receiver
+ * already holds. A server resends whole 2 KB light arrays when few or none of their 4096 values changed; both
+ * ends keep the last arrays, so only the differences travel and the receiver rebuilds the complete updates.
+ * Needs no shared tables: the probabilities start fixed and adapt from batch to batch along one connection,
+ * which delivers them in order. Server and client carry the same copy of this class.
  */
 public final class LightFrame {
     public static final int ARRAY_BYTES = 2048;
+    public static final int MAX_ENTRIES = 1024;
     private static final int NIBBLES = 4096;
+    /** First byte of a batch: the probabilities start afresh with it. */
+    private static final int FRESH = 1;
     private static final byte[] DARK = new byte[ARRAY_BYTES];
 
     /**
@@ -19,8 +25,14 @@ public final class LightFrame {
      */
     public record Update(long[] masks, byte[][] arrays) {}
 
+    /** One chunk's update within a batch. */
+    public record Entry(int x, int z, Update update) {}
+
     /** The array last received for a light kind (0 sky, 1 block) and mask bit, or null. */
     public interface Held { byte[] get(int kind, int bit); }
+
+    /** What is held of each chunk. */
+    public interface Source { Held of(int x, int z); }
 
     private LightFrame() {}
 
@@ -69,57 +81,164 @@ public final class LightFrame {
 
     // ---- coding -----------------------------------------------------------------------------
 
-    /** Two check bytes over the resulting arrays, then the coded masks and differences. */
-    public static byte[] encode(Update update, Held held) {
-        Model model = new Model();
-        RangeEncoder coder = new RangeEncoder();
-        for (int m = 0; m < 4; m++) model.writeMask(coder, m, update.masks()[m]);
-        int index = 0;
-        for (int kind = 0; kind < 2; kind++) {
-            for (long rest = update.masks()[kind]; rest != 0; rest &= rest - 1) {
-                byte[] base = held.get(kind, Long.numberOfTrailingZeros(rest));
-                model.against.write(coder, base != null);
-                model.writeArray(coder, kind, update.arrays()[index++], base != null ? base : DARK);
+    /** The sending end of one connection. Not thread-safe. */
+    public static final class Sender {
+        /** Null: the next batch starts afresh. */
+        private Model model;
+
+        /** The receiver could not follow: the next batch must not depend on any earlier one. */
+        public void restart() { model = null; }
+
+        /**
+         * One batch: a flag byte, two check bytes over everything it stands for, then the coded positions,
+         * masks and differences. No chunk may appear twice.
+         */
+        public byte[] write(List<Entry> entries, Source held) {
+            if (entries.isEmpty() || entries.size() > MAX_ENTRIES) throw new IllegalArgumentException("light batch size");
+            boolean fresh = model == null;
+            Model next = fresh ? new Model() : model;
+            // A failure half way would leave probabilities the receiver cannot have.
+            model = null;
+            RangeEncoder coder = new RangeEncoder();
+            Numbers numbers = new Numbers();
+            numbers.write(coder, entries.size());
+            Numbers across = new Numbers(), along = new Numbers();
+            int x = 0, z = 0;
+            for (Entry entry : entries) {
+                across.write(coder, entry.x() - x);
+                along.write(coder, entry.z() - z);
+                x = entry.x();
+                z = entry.z();
             }
+            for (Entry entry : entries) {
+                Update update = entry.update();
+                Held known = held.of(entry.x(), entry.z());
+                for (int m = 0; m < 4; m++) next.writeMask(coder, m, update.masks()[m]);
+                int index = 0;
+                for (int kind = 0; kind < 2; kind++) {
+                    for (long rest = update.masks()[kind]; rest != 0; rest &= rest - 1) {
+                        byte[] base = known.get(kind, Long.numberOfTrailingZeros(rest));
+                        next.against.write(coder, base != null);
+                        next.writeArray(coder, kind, update.arrays()[index++], base != null ? base : DARK);
+                    }
+                }
+            }
+            byte[] coded = coder.finish();
+            int check = check(entries);
+            byte[] out = new byte[coded.length + 3];
+            out[0] = (byte) (fresh ? FRESH : 0);
+            out[1] = (byte) (check >>> 8);
+            out[2] = (byte) check;
+            System.arraycopy(coded, 0, out, 3, coded.length);
+            model = next;
+            return out;
         }
-        byte[] coded = coder.finish();
-        int check = check(update.arrays());
-        byte[] out = new byte[coded.length + 2];
-        out[0] = (byte) (check >>> 8);
-        out[1] = (byte) check;
-        System.arraycopy(coded, 0, out, 2, coded.length);
-        return out;
     }
 
-    /**
-     * The update a frame stands for.
-     *
-     * @throws IllegalArgumentException when the frame refers to an array the receiver does not hold, or the
-     *         result is not what the sender had: the receiver then needs the chunk again
-     */
-    public static Update decode(byte[] frame, Held held) {
-        if (frame.length < 2) throw new IllegalArgumentException("short light frame");
-        Model model = new Model();
-        RangeDecoder coder = new RangeDecoder(frame, 2, frame.length);
-        long[] masks = new long[4];
-        for (int m = 0; m < 4; m++) masks[m] = model.readMask(coder, m);
-        byte[][] arrays = new byte[Long.bitCount(masks[0]) + Long.bitCount(masks[1])][];
-        int index = 0;
-        for (int kind = 0; kind < 2; kind++) {
-            for (long rest = masks[kind]; rest != 0; rest &= rest - 1) {
-                byte[] base = model.against.read(coder) ? held.get(kind, Long.numberOfTrailingZeros(rest)) : DARK;
-                if (base == null || base.length != ARRAY_BYTES) throw new IllegalArgumentException("light not held");
-                arrays[index++] = model.readArray(coder, kind, base);
+    /** The receiving end of one connection. Not thread-safe. */
+    public static final class Receiver {
+        /** Null until a fresh batch arrives, and again after one that could not be followed. */
+        private Model model;
+
+        /**
+         * The updates a batch stands for.
+         *
+         * @throws IllegalArgumentException when the batch refers to an array the receiver does not hold, the
+         *         result is not what the sender had, or an earlier batch failed: the receiver then needs the
+         *         chunks of {@link #positions} again, and the sender has to start afresh
+         */
+        public List<Entry> read(byte[] frame, Source held) {
+            int[][] positions = positions(frame);
+            boolean fresh = (frame[0] & FRESH) != 0;
+            Model current = fresh ? new Model() : model;
+            model = null;
+            if (current == null) throw new IllegalArgumentException("light batch after a lost one");
+            RangeDecoder coder = new RangeDecoder(frame, 3, frame.length);
+            readPositions(coder);
+            List<Entry> entries = new ArrayList<>(positions.length);
+            for (int[] position : positions) {
+                Held known = held.of(position[0], position[1]);
+                long[] masks = new long[4];
+                for (int m = 0; m < 4; m++) masks[m] = current.readMask(coder, m);
+                byte[][] arrays = new byte[Long.bitCount(masks[0]) + Long.bitCount(masks[1])][];
+                int index = 0;
+                for (int kind = 0; kind < 2; kind++) {
+                    for (long rest = masks[kind]; rest != 0; rest &= rest - 1) {
+                        byte[] base = current.against.read(coder) ? known.get(kind, Long.numberOfTrailingZeros(rest)) : DARK;
+                        if (base == null || base.length != ARRAY_BYTES) throw new IllegalArgumentException("light not held");
+                        arrays[index++] = current.readArray(coder, kind, base);
+                    }
+                }
+                entries.add(new Entry(position[0], position[1], new Update(masks, arrays)));
             }
+            if (check(entries) != (((frame[1] & 0xFF) << 8) | (frame[2] & 0xFF))) throw new IllegalArgumentException("light check mismatch");
+            model = current;
+            return entries;
         }
-        if (check(arrays) != (((frame[0] & 0xFF) << 8) | (frame[1] & 0xFF))) throw new IllegalArgumentException("light check mismatch");
-        return new Update(masks, arrays);
     }
 
-    private static int check(byte[][] arrays) {
+    /** The chunks of a batch as x, z pairs; readable whatever came before it. */
+    public static int[][] positions(byte[] frame) {
+        if (frame.length < 3) throw new IllegalArgumentException("short light batch");
+        return readPositions(new RangeDecoder(frame, 3, frame.length));
+    }
+
+    private static int[][] readPositions(RangeDecoder coder) {
+        int count = new Numbers().read(coder);
+        if (count < 1 || count > MAX_ENTRIES) throw new IllegalArgumentException("light batch size");
+        Numbers across = new Numbers(), along = new Numbers();
+        int[][] positions = new int[count][];
+        int x = 0, z = 0;
+        for (int i = 0; i < count; i++) {
+            x += across.read(coder);
+            z += along.read(coder);
+            positions[i] = new int[] {x, z};
+        }
+        return positions;
+    }
+
+    private static int check(List<Entry> entries) {
         int hash = 0x811c9dc5;
-        for (byte[] array : arrays) for (byte b : array) hash = (hash ^ (b & 0xff)) * 0x01000193;
+        for (Entry entry : entries) {
+            hash = (hash ^ entry.x()) * 0x01000193;
+            hash = (hash ^ entry.z()) * 0x01000193;
+            for (long mask : entry.update().masks()) hash = (hash ^ Long.hashCode(mask)) * 0x01000193;
+            for (byte[] array : entry.update().arrays()) for (byte b : array) hash = (hash ^ (b & 0xff)) * 0x01000193;
+        }
         return (hash ^ (hash >>> 16)) & 0xffff;
+    }
+
+    /** Integers as a zero flag, a sign, the number of bits and the bits, each with its own probability. */
+    private static final class Numbers {
+        private final Chance zero = new Chance(16000, 3), sign = new Chance(32768, 4);
+        private final Chance[] longer = new Chance[32], bit = new Chance[32];
+
+        Numbers() {
+            for (int i = 0; i < 32; i++) {
+                longer[i] = new Chance(32768, 3);
+                bit[i] = new Chance(32768, 4);
+            }
+        }
+
+        void write(RangeEncoder coder, int value) {
+            zero.write(coder, value == 0);
+            if (value == 0) return;
+            sign.write(coder, value < 0);
+            int magnitude = Math.abs(value), top = 31 - Integer.numberOfLeadingZeros(magnitude);
+            for (int i = 0; i < top; i++) longer[i].write(coder, true);
+            longer[top].write(coder, false);
+            for (int i = top - 1; i >= 0; i--) bit[i].write(coder, (magnitude >>> i & 1) != 0);
+        }
+
+        int read(RangeDecoder coder) {
+            if (zero.read(coder)) return 0;
+            boolean negative = sign.read(coder);
+            int top = 0;
+            while (longer[top].read(coder)) if (++top > 30) throw new IllegalArgumentException("light number");
+            int magnitude = 1;
+            for (int i = top - 1; i >= 0; i--) magnitude = magnitude << 1 | (bit[i].read(coder) ? 1 : 0);
+            return negative ? -magnitude : magnitude;
+        }
     }
 
     /** An adaptive binary probability that starts from a fixed guess. */
@@ -179,7 +298,7 @@ public final class LightFrame {
         }
     }
 
-    /** All probabilities of one frame; encoder and decoder build the same one and update it alike. */
+    /** All probabilities of the light cells; encoder and decoder build the same ones and update them alike. */
     static final class Model {
         private final Chance[] maskUsed = {new Chance(40000, 3), new Chance(30000, 3), new Chance(16000, 3), new Chance(16000, 3)};
         /** A mask bit is set, after a clear and after a set bit. */

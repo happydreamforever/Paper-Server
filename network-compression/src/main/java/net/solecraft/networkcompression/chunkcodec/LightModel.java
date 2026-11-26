@@ -73,9 +73,13 @@ final class LightModel {
 
     private record BlockEntity(int y, int xz, int type, byte[] bytes) {}
 
+    /** Keys of a block entity that some servers leave out of what they send, so that players cannot read them. */
+    private static final byte[][] PRIVATE_KEYS = {"LootTable".getBytes(java.nio.charset.StandardCharsets.UTF_8),
+        "LootTableSeed".getBytes(java.nio.charset.StandardCharsets.UTF_8)};
+
     /**
      * Writes a block entity list in one form: ordered by position and type, with the keys of every compound
-     * sorted. Game servers and clients otherwise write the same data in different orders.
+     * sorted, and without loot tables. Game servers and clients otherwise write the same data differently.
      */
     static void canonicalBlockEntities(byte[] b, int start, int end, ChunkBodyCodec.Out out) {
         ChunkBodyCodec.Reader r = new ChunkBodyCodec.Reader(b, start, end);
@@ -114,7 +118,7 @@ final class LightModel {
                 one.bytes(r.b, from, r.p - from);
                 byte[] name = java.util.Arrays.copyOfRange(r.b, from + 2, r.p);
                 writePayload(r, tag, depth + 1, one);
-                entries.add(new Entry(name, one.toArray()));
+                if (depth > 0 || !privateKey(name)) entries.add(new Entry(name, one.toArray()));
             }
             entries.sort((a, c) -> java.util.Arrays.compareUnsigned(a.name(), c.name()));
             for (Entry entry : entries) out.bytes(entry.bytes(), 0, entry.bytes().length);
@@ -130,6 +134,11 @@ final class LightModel {
             skipPayload(r, type, depth);
             out.bytes(r.b, from, r.p - from);
         }
+    }
+
+    private static boolean privateKey(byte[] name) {
+        for (byte[] key : PRIVATE_KEYS) if (java.util.Arrays.equals(name, key)) return true;
+        return false;
     }
 
     private static void skipNbt(ChunkBodyCodec.Reader r) {

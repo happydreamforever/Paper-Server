@@ -6,16 +6,24 @@ import java.util.*;
 import org.junit.jupiter.api.Test;
 
 class LightFrameTest {
-    /** What the client mod keeps: the arrays last received, by kind * 64 + bit. */
+    private static long key(int x, int z) { return ((long) z << 32) | (x & 0xffffffffL); }
+
+    private static void apply(Map<Integer, byte[]> held, LightFrame.Update update) {
+        int array = 0;
+        for (int kind = 0; kind < 2; kind++) for (int bit = 0; bit < 64; bit++) {
+            if ((update.masks()[2 + kind] >>> bit & 1) != 0) held.remove(kind * 64 + bit);
+            if ((update.masks()[kind] >>> bit & 1) != 0) held.put(kind * 64 + bit, update.arrays()[array++]);
+        }
+    }
+
+    /** What the client mod keeps: per chunk the arrays last received, by kind * 64 + bit. */
     private static final class Client {
-        final Map<Integer, byte[]> held = new HashMap<>();
-        LightFrame.Held view() { return (kind, bit) -> held.get(kind * 64 + bit); }
-        void apply(LightFrame.Update update) {
-            int array = 0;
-            for (int kind = 0; kind < 2; kind++) for (int bit = 0; bit < 64; bit++) {
-                if ((update.masks()[2 + kind] >>> bit & 1) != 0) held.remove(kind * 64 + bit);
-                if ((update.masks()[kind] >>> bit & 1) != 0) held.put(kind * 64 + bit, update.arrays()[array++]);
-            }
+        final Map<Long, Map<Integer, byte[]>> held = new HashMap<>();
+        final LightFrame.Receiver receiver = new LightFrame.Receiver();
+        int read(byte[] frame) {
+            List<LightFrame.Entry> entries = receiver.read(frame, (x, z) -> (kind, bit) -> held.getOrDefault(key(x, z), Map.of()).get(kind * 64 + bit));
+            for (var entry : entries) apply(held.computeIfAbsent(key(entry.x(), entry.z()), k -> new HashMap<>()), entry.update());
+            return entries.size();
         }
     }
 
@@ -53,75 +61,157 @@ class LightFrameTest {
         return new LightFrame.Update(new long[] {sky, block, emptySky, emptyBlock}, arrays);
     }
 
-    @Test void aClientRebuildsEveryUpdateExactly() {
+    /** A chunk both ends know, as after its chunk packet. */
+    private static void send(LightState server, Client client, int x, int z, Map<Integer, byte[]> light) {
+        server.chunk(key(x, z), chunkBody(light));
+        Map<Integer, byte[]> copy = new HashMap<>();
+        light.forEach((k, v) -> copy.put(k, v.clone()));
+        client.held.put(key(x, z), copy);
+    }
+
+    private static byte[] data(Map<Integer, byte[]> changes, long emptySky, long emptyBlock) {
+        long[] masks = {0, 0, emptySky, emptyBlock};
+        List<byte[]> arrays = new ArrayList<>();
+        new TreeMap<>(changes).forEach((k, array) -> { masks[k / 64] |= 1L << (k % 64); arrays.add(array); });
+        return LightFrame.writeVanilla(new LightFrame.Update(masks, arrays.toArray(new byte[0][])));
+    }
+
+    private static void assertSameLight(Map<Integer, byte[]> expected, Map<Integer, byte[]> actual, String where) {
+        assertEquals(expected.keySet(), actual.keySet(), where);
+        expected.forEach((k, v) -> assertArrayEquals(v, actual.get(k), where + " " + k));
+    }
+
+    @Test void aClientRebuildsEveryBatchExactly() {
         Random random = new Random(7);
-        Map<Integer, byte[]> light = new HashMap<>();
-        for (int bit = 3; bit < 9; bit++) light.put(bit, filled(bit < 5 ? 0 : 0xFF));
-        light.put(64 + 4, withTorch(filled(0), 8, 8, 8, 12));
         LightState server = new LightState();
         Client client = new Client();
-        server.chunk(1, chunkBody(light));
-        light.forEach((k, v) -> client.held.put(k, v.clone()));
-        long vanilla = 0, coded = 0;
-        for (int round = 0; round < 300; round++) {
-            long[] masks = new long[4];
-            List<byte[]> arrays = new ArrayList<>();
-            for (int kind = 0; kind < 2; kind++) for (int bit = 0; bit < 12; bit++) {
-                if (random.nextInt(8) != 0) continue;
-                int choice = random.nextInt(10), key = kind * 64 + bit;
-                if (choice == 0) { masks[2 + kind] |= 1L << bit; light.remove(key); continue; }
-                byte[] array = light.getOrDefault(key, filled(0)).clone();
-                if (choice == 1) random.nextBytes(array);
-                else if (choice == 2) array = filled(random.nextInt(256));
-                else if (choice < 7) array = withTorch(array, random.nextInt(16), random.nextInt(16), random.nextInt(16), 1 + random.nextInt(14));
-                else if (choice == 7) for (int i = 0; i < 40; i++) set(array, random.nextInt(16), random.nextInt(16), random.nextInt(16), random.nextInt(16));
-                masks[kind] |= 1L << bit;
-                light.put(key, array);
-                arrays.add(array);
-            }
-            byte[] data = LightFrame.writeVanilla(new LightFrame.Update(masks, arrays.toArray(new byte[0][])));
-            byte[] frame = server.update(1, data);
-            assertNotNull(frame);
-            LightFrame.Update rebuilt = LightFrame.decode(frame, client.view());
-            assertArrayEquals(data, LightFrame.writeVanilla(rebuilt), "round " + round);
-            client.apply(rebuilt);
-            vanilla += data.length; coded += frame.length;
+        int[][] chunks = {{0, 0}, {1, 0}, {-3, 7}, {1875000, -1875000}, {-1, -1}};
+        List<Map<Integer, byte[]>> truth = new ArrayList<>();
+        for (int[] chunk : chunks) {
+            Map<Integer, byte[]> light = new HashMap<>();
+            for (int bit = 3; bit < 9; bit++) light.put(bit, filled(bit < 5 ? 0 : 0xFF));
+            light.put(64 + 4, withTorch(filled(0), 8, 8, 8, 12));
+            truth.add(light);
+            send(server, client, chunk[0], chunk[1], light);
         }
+        long vanilla = 0, coded = 0;
+        for (int round = 0; round < 150; round++) {
+            for (int update = 0, updates = 1 + random.nextInt(5); update < updates; update++) {
+                int which = random.nextInt(chunks.length);
+                Map<Integer, byte[]> light = truth.get(which), changes = new HashMap<>();
+                long[] empty = new long[2];
+                for (int kind = 0; kind < 2; kind++) for (int bit = 0; bit < 12; bit++) {
+                    if (random.nextInt(8) != 0) continue;
+                    int choice = random.nextInt(10), k = kind * 64 + bit;
+                    if (choice == 0) { empty[kind] |= 1L << bit; light.remove(k); continue; }
+                    byte[] array = light.getOrDefault(k, filled(0)).clone();
+                    if (choice == 1) random.nextBytes(array);
+                    else if (choice == 2) array = filled(random.nextInt(256));
+                    else if (choice < 7) array = withTorch(array, random.nextInt(16), random.nextInt(16), random.nextInt(16), 1 + random.nextInt(14));
+                    else if (choice == 7) for (int i = 0; i < 40; i++) set(array, random.nextInt(16), random.nextInt(16), random.nextInt(16), random.nextInt(16));
+                    changes.put(k, array);
+                    light.put(k, array);
+                }
+                byte[] data = data(changes, empty[0], empty[1]);
+                assertTrue(server.add(key(chunks[which][0], chunks[which][1]), data));
+                vanilla += data.length;
+            }
+            byte[] frame = server.take();
+            client.read(frame);
+            coded += frame.length;
+            for (int i = 0; i < chunks.length; i++) assertSameLight(truth.get(i), client.held.get(key(chunks[i][0], chunks[i][1])), "round " + round);
+        }
+        assertNull(server.take());
         assertTrue(coded < vanilla / 2, coded + " of " + vanilla);
     }
 
     @Test void unchangedAndSlightlyChangedArraysAreSmall() {
         byte[] sky = withTorch(filled(0), 5, 5, 5, 14), changed = withTorch(sky, 10, 9, 8, 7);
+        LightState server = new LightState();
         Client client = new Client();
-        client.held.put(4, sky);
-        byte[] same = LightFrame.encode(update(1 << 4, 0, 0, 0, sky), client.view());
-        assertTrue(same.length <= 8, "unchanged: " + same.length);
-        byte[] delta = LightFrame.encode(update(1 << 4, 0, 0, 0, changed), client.view());
+        send(server, client, 40, -12, Map.of(4, sky));
+        byte[] data = data(Map.of(4, sky), 0, 0);
+        assertTrue(server.add(key(40, -12), data));
+        client.read(server.take());
+        byte[] same = null;
+        for (int i = 0; i < 8; i++) {
+            server.add(key(40, -12), data);
+            same = server.take();
+            client.read(same);
+        }
+        assertTrue(same.length <= 12, "unchanged, once the probabilities have adapted: " + same.length);
+        server.add(key(40, -12), data(Map.of(4, changed), 0, 0));
+        byte[] delta = server.take();
         // A few hundred changed cells take about a tenth of the array.
         assertTrue(delta.length < 200, "a small light source: " + delta.length);
-        assertArrayEquals(changed, LightFrame.decode(delta, client.view()).arrays()[0]);
-        assertTrue(LightFrame.encode(update(0, 0, 0, 0), client.view()).length <= 4);
+        client.read(delta);
+        assertArrayEquals(changed, client.held.get(key(40, -12)).get(4));
     }
 
-    @Test void aMissingOrDifferentBaseIsReportedNotGuessed() {
+    @Test void updatesOfOneChunkMergeAndANewerChunkPacketReplacesThem() {
+        byte[] first = withTorch(filled(0), 3, 3, 3, 9), second = withTorch(filled(0), 9, 9, 9, 9);
+        LightState server = new LightState();
+        Client client = new Client();
+        send(server, client, 2, 3, Map.of(4, filled(0), 5, filled(0)));
+        server.add(key(2, 3), data(Map.of(4, first), 1 << 5, 0));
+        server.add(key(2, 3), data(Map.of(5, second), 1 << 4, 0));
+        assertEquals(1, client.read(server.take()));
+        assertSameLight(Map.of(5, second), client.held.get(key(2, 3)), "merged");
+        server.add(key(2, 3), data(Map.of(5, first), 0, 0));
+        send(server, client, 2, 3, Map.of(4, second));
+        assertNull(server.take(), "the chunk packet carries newer light");
+        server.add(key(2, 3), data(Map.of(4, first), 0, 0));
+        server.forget(key(2, 3));
+        assertFalse(server.isWaiting());
+    }
+
+    @Test void aLostBaseIsReportedAndLaterBatchesWaitForAFreshOne() {
         byte[] base = withTorch(filled(0), 5, 5, 5, 14), next = withTorch(base, 12, 12, 12, 6);
-        Client sender = new Client(), receiver = new Client();
-        sender.held.put(64 + 2, base);
-        byte[] frame = LightFrame.encode(update(0, 1 << 2, 0, 0, next), sender.view());
-        assertThrows(IllegalArgumentException.class, () -> LightFrame.decode(frame, receiver.view()));
-        receiver.held.put(64 + 2, withTorch(base, 1, 1, 1, 3));
-        assertThrows(IllegalArgumentException.class, () -> LightFrame.decode(frame, receiver.view()));
-        assertThrows(IllegalArgumentException.class, () -> LightFrame.decode(new byte[1], receiver.view()));
+        LightState server = new LightState();
+        Client client = new Client();
+        send(server, client, 1, 1, Map.of(64 + 2, base));
+        send(server, client, 8, 1, Map.of(64 + 2, base));
+        server.add(key(1, 1), data(Map.of(64 + 2, base), 0, 0));
+        client.read(server.take());
+        client.held.get(key(1, 1)).put(64 + 2, withTorch(base, 1, 1, 1, 3));
+        server.add(key(1, 1), data(Map.of(64 + 2, next), 0, 0));
+        byte[] broken = server.take();
+        assertThrows(IllegalArgumentException.class, () -> client.read(broken));
+        assertArrayEquals(new int[] {1, 1}, LightFrame.positions(broken)[0]);
+        // What follows builds on the lost batch: refused, but its chunks can still be named.
+        server.add(key(8, 1), data(Map.of(64 + 2, next), 0, 0));
+        byte[] after = server.take();
+        assertThrows(IllegalArgumentException.class, () -> client.read(after));
+        assertArrayEquals(new int[] {8, 1}, LightFrame.positions(after)[0]);
+        // The server starts afresh and sends both chunks again.
+        server.restart();
+        send(server, client, 1, 1, Map.of(64 + 2, next));
+        send(server, client, 8, 1, Map.of(64 + 2, next));
+        server.add(key(8, 1), data(Map.of(64 + 2, base), 0, 0));
+        client.read(server.take());
+        assertArrayEquals(base, client.held.get(key(8, 1)).get(64 + 2));
+        assertThrows(IllegalArgumentException.class, () -> new LightFrame.Receiver().read(new byte[2], (x, z) -> (k, b) -> null));
     }
 
-    @Test void unknownChunksAreLeftAloneAndPackingKeepsEveryByte() {
+    @Test void unknownChunksAreLeftAloneAndAFullBatchIsDueAtOnce() {
         LightState server = new LightState();
         byte[] data = LightFrame.writeVanilla(update(1 << 1, 0, 0, 0, filled(3)));
-        assertNull(server.update(9, data));
+        assertFalse(server.add(9, data));
         server.chunk(9, chunkBody(Map.of(1, filled(3))));
-        assertNotNull(server.update(9, data));
+        assertTrue(server.add(9, data));
+        assertFalse(server.isFull());
+        for (int i = 10; i < 80; i++) {
+            server.chunk(i, chunkBody(Map.of(1, filled(3))));
+            server.add(i, data);
+        }
+        assertTrue(server.isFull());
+        assertNotNull(server.take());
+        assertFalse(server.isFull());
         server.forget(9);
-        assertNull(server.update(9, data));
+        assertFalse(server.add(9, data));
+    }
+
+    @Test void packingKeepsEveryByte() {
         Random random = new Random(3);
         byte[] noise = new byte[LightFrame.ARRAY_BYTES];
         random.nextBytes(noise);

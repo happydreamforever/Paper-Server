@@ -215,10 +215,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         var extras = new NebPaperConnection.Extras(
             settings.compactMovement() && player.getListeningPluginChannels().contains(NebPaperConnection.MOVE_CAPABILITY),
             player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY),
-            settings.nearTerrainFirst(), settings.paceFarEntities());
+            settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis());
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
             fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable,
-            inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_DELTA_CAPABILITY), extras);
+            inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_BATCH_CAPABILITY), extras);
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 

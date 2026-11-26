@@ -1,6 +1,6 @@
 # Network compression: usage guide
 
-Server plugin **SolecraftNetworkCompression 1.15.0** and client mod **amethyst-neb `1.21.11-2+solecraft.29`**,
+Server plugin **SolecraftNetworkCompression 1.16.0** and client mod **amethyst-neb `1.21.11-2+solecraft.30`**,
 branch `feature/network-bandwidth-optimization` in both repositories. This file is identical in
 Paper-Server and Amethyst-Android. For problems, see the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md).
@@ -18,7 +18,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 - **Persistent terrain cache.** The client stores received chunks on the device. When it already
   has a chunk, the server sends a ~16-byte reference instead of the chunk.
 - **Compact terrain and light.** New chunks are sent in a coding both sides share (about 2.5 KB
-  instead of about 36 KB raw), and light updates as the values that changed.
+  instead of about 36 KB raw), and light updates as the values that changed, several chunks at a time.
 - **Terrain prediction.** The client generates the world around it from the seed, and the server
   sends only how the real chunk differs (about 200 bytes). The server keeps its own copy of that
   generated terrain in the `neb_baseline` world and generates only what clients ask for. After a join
@@ -33,7 +33,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 
 | Side | File | Where it goes | Contains |
 |---|---|---|---|
-| Server | `solecraft-network-compression-1.15.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
+| Server | `solecraft-network-compression-1.16.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
 | Client | `amethyst-neb.jar` | inside the APK; the launcher copies it to `<gameDir>/mods/` | mod + the Fabric API modules it uses + Zstd + LevelDB |
 
 Exactly one file per side. Keep only one `solecraft-network-compression-*.jar` in `plugins/`.
@@ -41,10 +41,10 @@ The APK no longer ships `fabric-api-neb.jar`: on the first launch after upgradin
 renames an old copy to `fabric-api-neb.jar.disabled-by-neb`, unless another installed mod still
 needs Fabric API. Android Zstd natives come from the APK, so update the APK, not just the jar.
 
-**Upgrade both sides together.** Plugin 1.15.0 and solecraft.29 share a new chunk coding and
-prediction protocol; with a mixed pair the connection is still compressed, but chunks are sent plain
+**Upgrade both sides together.** Plugin 1.16.0 and solecraft.30 share a new prediction and light
+protocol; with a mixed pair the connection is still compressed, but chunks are sent plain
 and without prediction. **Check the client version after installing an APK**: the game log must list
-`neb-fabric 1.21.11-2+solecraft.29`, with the Fabric API modules nested under it and no separate
+`neb-fabric 1.21.11-2+solecraft.30`, with the Fabric API modules nested under it and no separate
 `fabric-api` mod.
 
 ## Build
@@ -57,7 +57,7 @@ Gradle calls):
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Result: `network-compression\build\libs\solecraft-network-compression-1.15.0.jar`.
+Result: `network-compression\build\libs\solecraft-network-compression-1.16.0.jar`.
 
 Client, from the Amethyst-Android checkout:
 
@@ -83,7 +83,7 @@ To build and test only the mod: `cd docs\neb-mod` then `.\gradlew.bat test bundl
 
 Old settings are migrated automatically on first start:
 
-- an older server `config.yml` is rewritten as version 6 with every value you set kept, new keys
+- an older server `config.yml` is rewritten as version 7 with every value you set kept, new keys
   added and current comments; the old file stays as `config.v<N>.yml.bak`, and the console lists what
   changed (for example a recommendation when your `batch-wait-ms` is below the default of 100);
 - a client file that still holds the old upload window of 200 ms moves to the new default of 400;
@@ -104,7 +104,8 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.field-codec` | `true` | Protocol 3: compact keep-alive/tick frames and entity repeats (needs compact-headers). |
 | `transport.inline-frames` | `true` | Put entity-spawn bundles, terrain cache references and keep-alives inside the batches instead of separate packets. Only used with clients that advertise it (solecraft.10+). |
 | `transport.chunk-codec` | `true` | Send uncached terrain in the lossless chunk coding. Needs `inline-frames` and a client with the same model. |
-| `transport.baseline` | `true` | Predict terrain from the world seed on both ends. Creates the `neb_baseline` world, sends the seed to the client, and turns itself off when anti-xray is enabled. Costs server CPU and memory. |
+| `transport.baseline` | `true` | Predict terrain from the world seed on both ends. Creates the `neb_baseline` world, sends the seed to the client, and turns itself off when anti-xray is enabled. Costs server CPU and memory; see [Server load](#server-load-of-terrain-prediction). |
+| `transport.light-batch-ms` | `500` | Longest time a light update waits to be sent together with others (0-2000; `0` = each on its own). The client still lights its own block changes at once. |
 | `transport.near-terrain-first` | `true` | A chunk the client does not store waits until both sides hold its terrain (mostly after joins and teleports): never the 3x3 around the player, at most 30 s. Needs `baseline`. |
 | `transport.pace-far-entities` | `true` | Send movement of entities more than 24 blocks away 2.5 times a second; they move less smoothly at that distance. |
 | `transport.compact-movement` | `true` | Let capable clients write movement packets compactly (positions rounded to under a millionth of a block, rotation to 1/64 degree). Needs `field-codec`. |
@@ -223,23 +224,57 @@ Recommended server settings (the plugin does not change the first two for you):
 | `spigot.yml`, `world-settings.default.entity-tracking-range` | `animals`, `monsters`, `misc` | `48` | Mobs and dropped items appear only within 48 blocks. |
 | plugin `config.yml` | `transport.terrain-chunks-per-second` | `3` | Terrain arrives more slowly; applies to every player. |
 
-Measured on 2026-11-26 with those settings: three new maps, one desktop client on a 4-core test machine
+Measured on 2026-11-26 with those settings: three maps, one desktop client on a 4-core test machine
 shared with the server, walking 4.3 blocks/s into new terrain for 150 s, one run each. KB/s = download
 plus upload without network headers (about 0.3-0.5 KB/s more).
 
-| Map | Walking, 1.14.0 | Walking, 1.15.0 | Join worst 10 s, 1.14.0 | Join worst 10 s, 1.15.0 |
-|---|---|---|---|---|
-| cold ocean | 1.15 | 0.96 | 5.7 | 3.1 |
-| plains, forest, dripstone caves | 1.61 | 1.26 | 8.0 | 5.5 |
-| warm ocean | 1.01 | 0.86 | 10.0 | 5.7 |
+| Map | Walking, 1.15.0 | Walking, 1.16.0 | Walking worst 60 s, 1.16.0 | Join worst 10 s, 1.15.0 | Join worst 10 s, 1.16.0 |
+|---|---|---|---|---|---|
+| cold ocean | 0.96 | 0.84 | 1.02 | 3.1 | 3.0 |
+| plains, forest, dripstone caves | 1.26 | 1.14 | 1.50 | 5.5 | 3.6 |
+| warm ocean | 0.86 | 0.80 | 1.04 | 5.7 | 3.6 |
 
-With 1.15.0: teleport worst 10 s 1.7-4.4 KB/s, reconnecting worst 10 s 3.6-4.1 KB/s, the first 30 s after
-stopping 0.3-0.5 KB/s. Without the chunk limit (cold ocean map): walking 1.09 KB/s, join worst 10 s 3.8.
+With 1.16.0: teleport worst 10 s 1.0-3.5 KB/s, reconnecting worst 10 s 3.6-4.4 KB/s, the first 30 s after
+stopping 0.35-0.54 KB/s. Without the chunk limit (cold ocean map): walking 1.02 KB/s, join worst 10 s 3.6.
 
-- **The 1 KB/s target** is met while walking on two of the three maps and after stopping, not on joins.
+- **The 1 KB/s target** is met by the walking average on two of the three maps and after stopping. The
+  worst minute of walking is still slightly above it on all three, and joins are well above it.
 - **New terrain waits** a little after a join or teleport (`transport.near-terrain-first`).
 - **The phone has not been measured.** The gain from prediction depends on it generating terrain fast
-  enough.
+  enough, and 1.16.0 makes the client work harder (below).
+
+## Server load of terrain prediction
+
+The server generates each region a client asks for in `neb_baseline`, starting from an empty world, and
+unloads it afterwards without saving. Both sides do this, so a region depends only on the seed and its
+place, and the baseline world holds nothing between regions. (Up to 1.15.0 the server never unloaded
+that world, so its memory grew for as long as players explored.)
+
+The work runs on Paper's chunk worker threads, shared with ordinary world generation. Paper starts **one**
+worker thread on machines with fewer than 8 processor cores. Measured on an idle 4-core machine, 24
+regions in a row:
+
+| Setup | Time per region |
+|---|---|
+| 1.15.0, one worker thread | 8.8 s |
+| 1.16.0, one worker thread | 5.1 s |
+| 1.16.0, three worker threads | 3.4 s |
+
+With a client playing on the same machine a region took 4.2-4.9 s (1.15.0: 6.1-6.5 s), one worker thread.
+A walking player asks for about one region every 9 s. To give generation more threads, set
+`chunk-system.worker-threads` in `config/paper-global.yml` (for example `3` on a 4-core server) and
+restart. This also speeds up ordinary chunk generation and takes processor time from other work while
+generating, so watch the tick time after changing it.
+
+Cost while one player walked, 1.15.0 to 1.16.0, on that test machine (client with software rendering):
+
+| | Processor, share of one core | Peak memory |
+|---|---|---|
+| Server | 55-61% to 68-81% | 2.4-2.7 GB to 1.9-2.0 GB |
+| Client | 61-72% to 80-97% | 1.8-2.5 GB to 1.6-1.8 GB |
+
+The extra processor time is the price of generating every region from an empty world. A client that gets
+too slow or hot can turn prediction off (`transport.baseline`).
 
 ## Server random precision
 

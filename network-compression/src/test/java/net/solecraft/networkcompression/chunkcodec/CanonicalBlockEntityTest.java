@@ -46,6 +46,21 @@ class CanonicalBlockEntityTest {
         assertArrayEquals(canonical(one), canonical(canonical(other)));
     }
 
+    @Test void lootTablesAreLeftOutAsSomeServersDo() throws IOException {
+        Body pot = o -> { o.writeByte(8); o.writeUTF("sherds"); o.writeUTF("brick"); };
+        byte[] with = bytes(o -> {
+            o.writeByte(1); o.writeByte(1); o.writeShort(5); o.writeByte(9); o.writeByte(10);
+            o.writeByte(8); o.writeUTF("LootTable"); o.writeUTF("minecraft:pots/trial_chambers/corridor");
+            o.writeByte(4); o.writeUTF("LootTableSeed"); o.writeLong(42);
+            pot.write(o); o.writeByte(0);
+        });
+        byte[] without = bytes(o -> {
+            o.writeByte(1); o.writeByte(1); o.writeShort(5); o.writeByte(9); o.writeByte(10);
+            pot.write(o); o.writeByte(0);
+        });
+        assertArrayEquals(canonical(without), canonical(with));
+    }
+
     @Test void anEmptyListStaysAndATruncatedOneIsRejected() throws IOException {
         assertArrayEquals(new byte[] {0}, canonical(new byte[] {0}));
         byte[] whole = bytes(o -> { o.writeByte(1); entity(o, 1, 1, false); });

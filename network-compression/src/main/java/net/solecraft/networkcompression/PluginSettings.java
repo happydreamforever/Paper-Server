@@ -11,8 +11,8 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean consoleEnabled, int consoleIntervalSeconds, long consoleQuietBelowBytesPerSecond,
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
-                             boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities) {
-    public static final int CONFIG_VERSION = 6;
+                             boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis) {
+    public static final int CONFIG_VERSION = 7;
     /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
     public static final int RECOMMENDED_BATCH_WAIT_MS = 100;
     /** Deprecated JVM switch from 1.0.x; still honoured so old launch scripts keep recording. */
@@ -41,7 +41,8 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             clamp(config.getInt("debug.max-file-size-mb", 64), 1, 1024) * MB,
             config.getBoolean("transport.compact-movement", true),
             config.getBoolean("transport.near-terrain-first", true),
-            config.getBoolean("transport.pace-far-entities", true));
+            config.getBoolean("transport.pace-far-entities", true),
+            clamp(config.getInt("transport.light-batch-ms", 500), 0, 2000));
     }
 
     /** True for files written by plugin 1.0.x, which had no {@code config-version}. */
