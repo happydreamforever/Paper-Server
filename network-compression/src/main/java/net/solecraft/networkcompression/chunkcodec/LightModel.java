@@ -94,8 +94,14 @@ final class LightModel {
             one.u8(low);
             one.varint(type);
             int tag = r.u8();
-            one.u8(tag);
-            if (tag != 0) writePayload(r, tag, 0, one);
+            ChunkBodyCodec.Out data = new ChunkBodyCodec.Out();
+            if (tag != 0) writePayload(r, tag, 0, data);
+            // No data and an empty compound mean the same to the game, and the two ends write either.
+            if (tag == 10 && data.len == 1) one.u8(0);
+            else {
+                one.u8(tag);
+                one.bytes(data.buf, 0, data.len);
+            }
             list.add(new BlockEntity((short) (high << 8 | low), xz, type, one.toArray()));
         }
         if (r.p != end) throw new IllegalArgumentException("block entities");

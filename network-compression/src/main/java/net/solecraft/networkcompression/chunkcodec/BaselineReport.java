@@ -9,7 +9,11 @@ import java.util.List;
  * <ul>
  * <li>When they changed: the regions it has generated or is generating, in that order (the server generates
  * the same ones in the same order), and the regions it holds now (fingerprints of any other region are void).</li>
- * <li>Fingerprints of chunks it holds and the server may be about to send; each chunk is reported once.</li>
+ * <li>One check for each region it newly holds: a digest over the block terrain of its chunks and the two
+ * bytes of each chunk's fingerprint over light and block entities. A server whose own region gives the same
+ * digest knows every fingerprint without being told.</li>
+ * <li>Fingerprints of single chunks, only for regions whose check the server disputed
+ * (neb:baseline_dispute), of chunks the server may be about to send; each chunk is reported once.</li>
  * </ul>
  * A region key has z in the high and x in the low 32 bits. A fingerprint is laid out as
  * {@link ChunkCodecSupport} builds it: two bytes over the light, a 24-bit mask of the sections with more
@@ -18,21 +22,53 @@ import java.util.List;
  * @param wanted null when the report carries no region lists
  * @param held   null exactly when {@code wanted} is
  */
-public record BaselineReport(long[] wanted, long[] held, List<Chunk> chunks) {
+public record BaselineReport(long[] wanted, long[] held, List<Check> checks, List<Chunk> chunks) {
     public static final int MAX_REGIONS = 64, MAX_CHUNKS = 1024;
+    private static final int HAS_LISTS = 1, HAS_CHECKS = 2;
+    /** Bytes of {@link Check#parts}: {@link ChunkCodecSupport#regionParts} of 8x8 chunks. */
+    public static final int PARTS = 64 * ChunkCodecSupport.CHECKED_BY_CHUNK;
     private static final int SECTIONS = 24, FULL_POSITION = 0xFF, EXPLICIT_MASK = SECTIONS + 1, MASK_END = 5;
 
     public record Chunk(int x, int z, byte[] fingerprint) {}
+
+    /**
+     * A region held, with {@link ChunkCodecSupport#regionDigest} and {@link ChunkCodecSupport#regionParts} of
+     * the fingerprints of its chunks.
+     */
+    public record Check(long region, long digest, byte[] parts) {
+        public Check {
+            if (parts.length != PARTS) throw new IllegalArgumentException("region parts");
+        }
+
+        @Override public boolean equals(Object other) {
+            return other instanceof Check check && region == check.region && digest == check.digest
+                && java.util.Arrays.equals(parts, check.parts);
+        }
+
+        @Override public int hashCode() { return Long.hashCode(region) * 31 + Long.hashCode(digest); }
+    }
+
+    /** A report without region checks. */
+    public BaselineReport(long[] wanted, long[] held, List<Chunk> chunks) { this(wanted, held, List.of(), chunks); }
 
     public byte[] write() {
         if ((wanted == null) != (held == null)) throw new IllegalArgumentException("one region list without the other");
         if (chunks.size() > MAX_CHUNKS) throw new IllegalArgumentException("too many chunks");
         ByteArrayOutputStream out = new ByteArrayOutputStream();
-        out.write(wanted != null ? 1 : 0);
+        if (checks.size() > MAX_REGIONS) throw new IllegalArgumentException("too many checks");
+        out.write((wanted != null ? HAS_LISTS : 0) | (checks.isEmpty() ? 0 : HAS_CHECKS));
         if (wanted != null) for (long[] list : new long[][] {wanted, held}) {
             if (list.length > MAX_REGIONS) throw new IllegalArgumentException("too many regions");
             varint(out, list.length);
             for (long key : list) { signed(out, (int) key); signed(out, (int) (key >> 32)); }
+        }
+        if (!checks.isEmpty()) {
+            varint(out, checks.size());
+            for (Check check : checks) {
+                signed(out, (int) check.region); signed(out, (int) (check.region >> 32));
+                for (int shift = 56; shift >= 0; shift -= 8) out.write((int) (check.digest >>> shift));
+                out.writeBytes(check.parts);
+            }
         }
         varint(out, chunks.size());
         Chunk previous = null;
@@ -58,15 +94,29 @@ public record BaselineReport(long[] wanted, long[] held, List<Chunk> chunks) {
     public static BaselineReport read(byte[] data) {
         int[] at = {0};
         int flags = next(data, at);
-        if (flags > 1) throw new IllegalArgumentException("report flags");
+        if (flags > (HAS_LISTS | HAS_CHECKS)) throw new IllegalArgumentException("report flags");
         long[][] lists = new long[2][];
-        if (flags == 1) for (int list = 0; list < 2; list++) {
+        if ((flags & HAS_LISTS) != 0) for (int list = 0; list < 2; list++) {
             int n = varint(data, at);
             if (n < 0 || n > MAX_REGIONS) throw new IllegalArgumentException("region count");
             lists[list] = new long[n];
             for (int i = 0; i < n; i++) {
                 int x = signed(data, at), z = signed(data, at);
                 lists[list][i] = ((long) z << 32) | (x & 0xffffffffL);
+            }
+        }
+        List<Check> checks = new ArrayList<>();
+        if ((flags & HAS_CHECKS) != 0) {
+            int n = varint(data, at);
+            if (n < 1 || n > MAX_REGIONS) throw new IllegalArgumentException("check count");
+            for (int i = 0; i < n; i++) {
+                int x = signed(data, at), z = signed(data, at);
+                long digest = 0;
+                for (int b = 0; b < 8; b++) digest = digest << 8 | next(data, at);
+                if (PARTS > data.length - at[0]) throw new IllegalArgumentException("truncated report");
+                byte[] parts = java.util.Arrays.copyOfRange(data, at[0], at[0] + PARTS);
+                at[0] += PARTS;
+                checks.add(new Check(((long) z << 32) | (x & 0xffffffffL), digest, parts));
             }
         }
         int count = varint(data, at);
@@ -99,7 +149,7 @@ public record BaselineReport(long[] wanted, long[] held, List<Chunk> chunks) {
             chunks.add(new Chunk(x, z, print));
         }
         if (at[0] != data.length) throw new IllegalArgumentException("trailing report bytes");
-        return new BaselineReport(lists[0], lists[1], chunks);
+        return new BaselineReport(lists[0], lists[1], checks, chunks);
     }
 
     private static void varint(ByteArrayOutputStream out, int value) {

@@ -640,6 +640,61 @@ class NebPipelineTest {
             assertEquals(List.of("neb:chunk_v2", "minecraft:block_update"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         }
     }
+    @Test void aRegionTheServerSeesDifferentlyIsDisputedOnce() throws Exception {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, false, false));
+        long differing = 1;
+        handler.serverDigest(region -> region == differing ? Long.valueOf(5) : region == 0 ? Long.valueOf(6) : null);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        long[] regions = {0, 1, 2};
+        byte[] parts = new byte[BaselineReport.PARTS];
+        var checks = List.of(new BaselineReport.Check(0, 6, parts), new BaselineReport.Check(1, 6, parts), new BaselineReport.Check(2, 6, parts));
+        byte[] report = new BaselineReport(regions, regions, checks, List.of()).write();
+        receive("neb:baseline_ready", out -> out.writeBytes(report));
+        channel.runPendingTasks();
+        // Only the region whose digest differs; the one the server does not hold yet waits to be compared.
+        Payload dispute = readOutbound();
+        assertEquals("neb:baseline_dispute", dispute.type());
+        assertArrayEquals(new byte[] {0, 0, 0, 1, 0, 0, 0, 0}, dispute.data());
+        assertNull(readOutbound());
+        assertTrue(handler.hasClientTerrain(0, 0));
+        assertFalse(handler.hasClientTerrain(8, 0));
+        assertTrue(handler.hasClientTerrain(16, 0));
+    }
+    @Test void changesOfFarBlocksAreGatheredAndNearOnesSentAtOnce() throws Exception {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, false, false, false, new NebPaperConnection.Extras(false, false, false, false, 0, 500));
+        when(listener.player.getY()).thenReturn(70.0);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        BlockPos far = new BlockPos(83, 70, 2), farToo = new BlockPos(-40, -12, 7), gone = new BlockPos(200, 70, 200);
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(far, Blocks.WATER.defaultBlockState()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(far, Blocks.STONE.defaultBlockState()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(farToo, Blocks.LAVA.defaultBlockState()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(gone, Blocks.LAVA.defaultBlockState()));
+            channel.writeOutbound(new ClientboundForgetLevelChunkPacket(new ChunkPos(gone)));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(new BlockPos(-3, 70, 2), Blocks.STONE.defaultBlockState()));
+            assertEquals(List.of("minecraft:forget_level_chunk", "minecraft:block_update"),
+                entries(client, flushBatch()).stream().map(Entry::type).toList());
+            channel.advanceTimeBy(500, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            List<Entry> sent = entries(client, flushBatch());
+            assertEquals(List.of("neb:block_batch"), sent.stream().map(Entry::type).toList());
+            Map<BlockPos, Integer> changes = new HashMap<>();
+            net.solecraft.networkcompression.chunkcodec.BlockBatch.read(sent.getFirst().body(), (x, y, z, place, state) ->
+                changes.put(new BlockPos(x * 16 + (place >> 8), y * 16 + (place & 15), z * 16 + (place >> 4 & 15)), state));
+            assertEquals(Map.of(far, net.minecraft.world.level.block.Block.getId(Blocks.STONE.defaultBlockState()),
+                farToo, net.minecraft.world.level.block.Block.getId(Blocks.LAVA.defaultBlockState())), changes);
+        }
+    }
     @Test void aForgottenChunkThatWasStillWaitingIsNeverSent() throws Exception {
         when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
         drainOutbound();

@@ -61,6 +61,18 @@ class CanonicalBlockEntityTest {
         assertArrayEquals(canonical(without), canonical(with));
     }
 
+    @Test void noDataAndAnEmptyCompoundBecomeTheSame() throws IOException {
+        byte[] none = bytes(o -> { o.writeByte(1); o.writeByte(1); o.writeShort(5); o.writeByte(9); o.writeByte(0); });
+        byte[] empty = bytes(o -> { o.writeByte(1); o.writeByte(1); o.writeShort(5); o.writeByte(9); o.writeByte(10); o.writeByte(0); });
+        byte[] onlyLoot = bytes(o -> {
+            o.writeByte(1); o.writeByte(1); o.writeShort(5); o.writeByte(9); o.writeByte(10);
+            o.writeByte(4); o.writeUTF("LootTableSeed"); o.writeLong(42); o.writeByte(0);
+        });
+        assertArrayEquals(none, canonical(none));
+        assertArrayEquals(none, canonical(empty));
+        assertArrayEquals(none, canonical(onlyLoot));
+    }
+
     @Test void anEmptyListStaysAndATruncatedOneIsRejected() throws IOException {
         assertArrayEquals(new byte[] {0}, canonical(new byte[] {0}));
         byte[] whole = bytes(o -> { o.writeByte(1); entity(o, 1, 1, false); });

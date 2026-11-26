@@ -27,6 +27,7 @@ class BaselineReportTest {
         BaselineReport read = BaselineReport.read(report.write());
         assertArrayEquals(report.wanted(), read.wanted());
         assertArrayEquals(report.held(), read.held());
+        assertEquals(report.checks(), read.checks());
         assertEquals(report.chunks().size(), read.chunks().size());
         for (int i = 0; i < report.chunks().size(); i++) {
             var a = report.chunks().get(i);
@@ -53,6 +54,40 @@ class BaselineReportTest {
         assertNull(BaselineReport.read(new BaselineReport(null, null, List.of()).write()).wanted());
     }
 
+    private static byte[] parts(int seed) {
+        byte[] parts = new byte[BaselineReport.PARTS];
+        new Random(seed).nextBytes(parts);
+        return parts;
+    }
+
+    @Test void regionChecksRoundTripAndStaySmall() {
+        List<BaselineReport.Check> checks = List.of(new BaselineReport.Check(key(-5, 3), Long.MIN_VALUE + 7, parts(1)),
+            new BaselineReport.Check(key(200000, -200000), -1L, parts(2)),
+            new BaselineReport.Check(key(0, 0), 0x0123456789ABCDEFL, parts(3)));
+        roundTrip(new BaselineReport(null, null, checks, List.of()));
+        roundTrip(new BaselineReport(new long[] {key(0, 0)}, new long[] {key(0, 0)}, checks,
+            List.of(new BaselineReport.Chunk(1, 1, print(new Random(9), 5)))));
+        assertTrue(new BaselineReport(null, null, checks.subList(2, 3), List.of()).write().length <= 13 + BaselineReport.PARTS);
+        assertThrows(IllegalArgumentException.class, () -> new BaselineReport.Check(0, 0, new byte[3]));
+    }
+
+    @Test void theRegionDigestSeesTheTerrainAndThePartsCarryTheRest() {
+        Random random = new Random(10);
+        byte[][] region = new byte[64][];
+        for (int i = 0; i < region.length; i++) region[i] = print(random, 0xF);
+        long digest = ChunkCodecSupport.regionDigest(region);
+        byte[] before = ChunkCodecSupport.regionParts(region);
+        assertEquals(BaselineReport.PARTS, before.length);
+        assertEquals(digest, ChunkCodecSupport.regionDigest(region.clone()));
+        region[63][1] ^= 1; // light and block entities: told chunk by chunk, not part of the digest
+        assertEquals(digest, ChunkCodecSupport.regionDigest(region));
+        assertTrue(!java.util.Arrays.equals(before, ChunkCodecSupport.regionParts(region)));
+        region[63][region[63].length - 1] ^= 1;
+        assertTrue(digest != ChunkCodecSupport.regionDigest(region));
+        byte[][] split = {{9, 9, 1, 2}, {9, 9, 3}}, moved = {{9, 9, 1}, {9, 9, 2, 3}};
+        assertTrue(ChunkCodecSupport.regionDigest(split) != ChunkCodecSupport.regionDigest(moved));
+    }
+
     @Test void aNeighbouringChunkCostsFiveBytesBeyondItsMixedSections() {
         Random random = new Random(8);
         List<BaselineReport.Chunk> column = new ArrayList<>();
@@ -63,7 +98,9 @@ class BaselineReportTest {
 
     @Test void malformedReportsAreRejected() {
         assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[0]));
-        assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {2, 0}));
+        assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {4, 0}));
+        assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {2, 0, 0}));
+        assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {2, 1, 0, 0, 1, 2, 3}));
         assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {1, 65}));
         assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {0, 1, 0x77, 0, 0, 0}));
         assertThrows(IllegalArgumentException.class, () -> BaselineReport.read(new byte[] {0, 1, -1, 0, 0, 0, 0, 26}));

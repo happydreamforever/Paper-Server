@@ -73,7 +73,7 @@ public final class NebIndex {
             "use_item_on", "use_item"
     );
     public static final List<String> PAYLOADS = java.util.stream.Stream.of(
-        "neb:ack", "neb:chunk_cache_manifest", "neb:chunk_cache_update", "neb:chunk_hash", "neb:chunk_request", "neb:chunk_v2",
+        "neb:ack", "neb:block_batch", "neb:chunk_cache_manifest", "neb:chunk_cache_update", "neb:chunk_hash", "neb:chunk_request", "neb:chunk_v2",
         "neb:dictionary_sync", "neb:index_sync", "neb:light_batch", "neb:light_request", "neb:packet_aggregation_packet",
         "neb:paper_handshake", "neb:stat_query", "neb:stat_resp")
         .sorted().toList();

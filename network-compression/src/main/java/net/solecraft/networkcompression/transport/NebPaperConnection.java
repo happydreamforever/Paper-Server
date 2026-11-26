@@ -23,6 +23,9 @@ import net.minecraft.network.protocol.game.*;
 import net.minecraft.resources.Identifier;
 import net.minecraft.server.level.ServerLevel;
 import net.minecraft.server.network.ServerGamePacketListenerImpl;
+import net.solecraft.networkcompression.chunkcodec.BaselineReport;
+import net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport;
+import net.solecraft.networkcompression.chunkcodec.BlockBatch;
 import net.solecraft.networkcompression.transport.wire.*;
 import net.solecraft.networkcompression.logging.DebugLog;
 import net.solecraft.networkcompression.logging.NetworkLoggingService;
@@ -47,21 +50,30 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String INLINE_CAPABILITY = "neb:inline_frames_v1";
     /** The client keeps the server's light arrays and decodes batches of updates sent as differences (neb:light_batch). */
     public static final String LIGHT_BATCH_CAPABILITY = "neb:light_batch_v1";
+    /** The client reads block changes gathered by {@link BlockBatch}. */
+    public static final String BLOCK_BATCH_CAPABILITY = "neb:block_batch_v1";
     /** The client writes its movement packets in the compact form of {@link MoveCodec}. */
     public static final String MOVE_CAPABILITY = "neb:move_codec_v1";
     /** The client stores every coded chunk it is sent, so it need not announce each one back. */
     public static final String IMPLICIT_CACHE_CAPABILITY = "neb:implicit_cache_v1";
     /** Later client abilities, decided at install time from the client's advertisement and config. */
-    public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis) {
+    public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
+                         int blockBatchMillis) {
         public static final Extras NONE = new Extras(false, false, false, false);
-        /** Without gathering: every light update is sent as a batch of its own. */
+        /** Without gathering: every light update is sent as a batch of its own, and every block change at once. */
         public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities) {
             this(moveCodec, implicitCache, waitForTerrain, paceEntities, 0);
         }
+        public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis) {
+            this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, 0);
+        }
         public Extras {
             lightBatchMillis = Math.max(0, Math.min(2000, lightBatchMillis));
+            blockBatchMillis = Math.max(0, Math.min(2000, blockBatchMillis));
         }
     }
+    /** Changes of blocks no farther than this from the player, in every direction, are never kept waiting. */
+    private static final int NEAR_BLOCKS = 16;
     /** Most chunk fingerprints kept for one client: more than the regions it holds cover. */
     private static final int MAX_CLIENT_CHUNKS = 4096;
     /** Most chunks one connection may ask to have sent again because a light update could not be rebuilt. */
@@ -150,8 +162,18 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** How long a light update may wait to be sent together with others. */
     private int lightBatchMillis;
     private io.netty.util.concurrent.ScheduledFuture<?> lightTask;
+    /** Block changes waiting to be sent together; null when switched off. */
+    private BlockBatch blocks;
+    private int blockBatchMillis;
+    private io.netty.util.concurrent.ScheduledFuture<?> blockTask;
+    private long blockChanges, blockBatches, blockBytes;
     /** The client's fingerprint of each baseline chunk it has reported; read by the server thread as well. */
     private final java.util.Map<Long, byte[]> clientTerrain = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The client's check of each region it holds and has not been disputed; read by the server thread as well. */
+    private final java.util.Map<Long, BaselineReport.Check> clientChecks = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Regions whose digest differed: the client reports their chunks one by one. */
+    private final Set<Long> disputed = new HashSet<>();
+    private long regionsDisputed;
     /** Regions the client holds, and those it wants generated, most urgent first. */
     private Set<Long> heldRegions = Set.of();
     private volatile long[] wantedRegions = new long[0];
@@ -174,6 +196,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             net.solecraft.networkcompression.baseline.BaselineWorld.regionOf((int) (position >> 32)));
     };
     void serverTerrain(java.util.function.LongPredicate ready) { serverTerrain = ready; }
+    /** The server's digest of a region it holds, or null. */
+    private java.util.function.LongFunction<Long> serverDigest = region -> {
+        var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+        return baseline == null ? null : baseline.digest(region);
+    };
+    void serverDigest(java.util.function.LongFunction<Long> digest) { serverDigest = digest; }
     private MoveCodec moves;
     private boolean implicitCache;
     private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, differingSections;
@@ -265,6 +293,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (inlineCapable && lightCapable) handler.lightState = new net.solecraft.networkcompression.chunkcodec.LightState();
         handler.lightBatchMillis = extras.lightBatchMillis();
         if (handler.fieldsOffered && extras.moveCodec()) handler.moves = new MoveCodec();
+        if (inlineCapable && extras.blockBatchMillis() > 0) handler.blocks = new BlockBatch();
+        handler.blockBatchMillis = extras.blockBatchMillis();
         handler.implicitCache = handler.chunkCodec && extras.implicitCache();
         if (handler.baselineOffered && extras.waitForTerrain()) handler.chunkHold = new ChunkHold<>();
         if (inlineCapable && extras.paceEntities()) handler.pacer = new EntityPacer();
@@ -322,11 +352,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public void beginWorldChange() {
         listener.connection.channel.eventLoop().execute(() -> {
             transitioning = true; references.clear(); suppressed.clear(); retryPlain.clear();
+            if (blocks != null) blocks.clear();
         });
     }
     public void changeWorld(ServerLevel next) {
         listener.connection.channel.eventLoop().execute(() -> {
             String previous = dimension(world); world = next; transitioning = false; references.clear(); suppressed.clear(); retryPlain.clear();
+            if (blocks != null) blocks.clear();
             networkLog("neb_world_change", true, out -> out.addProperty("from_dimension", previous));
         });
     }
@@ -397,11 +429,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 return;
             }
         }
+        // A chunk sent whole, or forgotten, makes the changes waiting for it pointless.
+        if (blocks != null && type != null) dropBlocks(type, copy);
         // Every packet from here on reaches the client, so this is where its light is remembered.
         if (lightState != null && type != null && followLight(type, copy, source, promise)) return;
         if ("minecraft:bundle_delimiter".equals(type)) {
-            // Light that waits must not end up inside a bundle.
+            // Light and blocks that wait must not end up inside a bundle.
             if (!passingBundle && lightState != null) sendLight();
+            if (!passingBundle && blocks != null) sendBlocks();
             // Delimiters are pipeline structure, never gameplay packets. Aggregating
             // only the members would defer their replay until after the vanilla
             // bundle is closed, so a bundle travels either completely ordinary or,
@@ -427,6 +462,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         boolean inlineBarrier = inlineFrames && type != null && INLINE_INSTEAD_OF_BARRIER.contains(type);
         if (inlineBarrier) inlineFramesSent++;
         if (type == null || (BARRIERS.contains(type) && !inlineBarrier)) {
+            if (blocks != null) {
+                // The player moves or leaves this world: what waits goes first, or no longer matters.
+                if ("minecraft:player_position".equals(type)) sendBlocks();
+                else if ("minecraft:respawn".equals(type) || "minecraft:start_configuration".equals(type)
+                    || "minecraft:login".equals(type)) blocks.clear();
+            }
             flushPending();
             if ("minecraft:respawn".equals(type)) {
                 transitioning = true; references.clear(); suppressed.clear();
@@ -451,7 +492,104 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             recordFullChunk(reason, copy);
             if (chunkCodec && !passingBundle && encodeChunk(copy, promise)) { source.release(); return; }
         }
+        if (blocks != null && !passingBundle && gatherBlocks(type, copy)) {
+            source.release();
+            promise.trySuccess();
+            return;
+        }
         enqueue(ctx, type, copy, source, promise);
+    }
+
+    /** Forgets waiting block changes that a whole chunk or its removal supersedes. */
+    private void dropBlocks(String type, ByteBuf packetBody) {
+        int start = packetBody.readerIndex(), length = packetBody.readableBytes();
+        if (type.equals("minecraft:level_chunk_with_light") && length > 8) {
+            blocks.removeChunk(packetBody.getInt(start), packetBody.getInt(start + 4));
+        } else if (type.equals("minecraft:forget_level_chunk") && length == 8) {
+            long position = packetBody.getLong(start);
+            blocks.removeChunk((int) position, (int) (position >> 32));
+        }
+    }
+
+    /**
+     * Lets changes of blocks away from the player wait, to be sent together; true when this packet was taken.
+     * Packets that rely on a block being there send what waits first.
+     */
+    private boolean gatherBlocks(String type, ByteBuf packetBody) {
+        boolean single = type.equals("minecraft:block_update");
+        if (!single && !type.equals("minecraft:section_blocks_update")) {
+            if (type.equals("minecraft:block_entity_data") || type.equals("minecraft:block_event")
+                || type.equals("minecraft:block_changed_ack")) sendBlocks();
+            return false;
+        }
+        long section;
+        int[] places;
+        int[] states;
+        try {
+            FriendlyByteBuf in = new FriendlyByteBuf(packetBody.duplicate());
+            if (single) {
+                long at = in.readLong();
+                int x = (int) (at >> 38), y = (int) (at << 52 >> 52), z = (int) (at << 26 >> 38);
+                section = BlockBatch.section(x >> 4, y >> 4, z >> 4);
+                places = new int[] {(x & 15) << 8 | (z & 15) << 4 | (y & 15)};
+                states = new int[] {in.readVarInt()};
+            } else {
+                section = in.readLong();
+                int count = in.readVarInt();
+                if (count < 1 || count > 4096) return false;
+                places = new int[count];
+                states = new int[count];
+                for (int i = 0; i < count; i++) {
+                    long entry = in.readVarLong();
+                    places[i] = (int) (entry & 0xFFF);
+                    states[i] = (int) (entry >>> 12);
+                }
+            }
+            if (in.isReadable()) return false;
+        } catch (RuntimeException unexpected) {
+            return false; // an unforeseen form of a packet goes as it is
+        }
+        if (nearPlayer(section, places)) {
+            // Sent at once, so an older change of the same block must not follow it.
+            for (int place : places) blocks.remove(section, place);
+            return false;
+        }
+        if (blocks.size() + places.length > BlockBatch.MAX_CHANGES) sendBlocks();
+        for (int i = 0; i < places.length; i++) blocks.put(section, places[i], states[i]);
+        blockChanges += places.length;
+        scheduleBlocks();
+        return true;
+    }
+
+    private boolean nearPlayer(long section, int[] places) {
+        double px = listener.player.getX(), py = listener.player.getY(), pz = listener.player.getZ();
+        int x = BlockBatch.sectionX(section) << 4, y = BlockBatch.sectionY(section) << 4, z = BlockBatch.sectionZ(section) << 4;
+        for (int place : places) {
+            if (Math.abs(x + (place >> 8) + 0.5 - px) <= NEAR_BLOCKS && Math.abs(y + (place & 15) + 0.5 - py) <= NEAR_BLOCKS
+                && Math.abs(z + (place >> 4 & 15) + 0.5 - pz) <= NEAR_BLOCKS) return true;
+        }
+        return false;
+    }
+
+    private void scheduleBlocks() {
+        if (blockTask != null) return;
+        blockTask = context.executor().schedule(() -> {
+            blockTask = null;
+            if (closed || reconfiguring || !enabled) return;
+            // Never in the middle of a bundle or a change of worlds.
+            if (passingBundle || transitioning) { scheduleBlocks(); return; }
+            try { sendBlocks(); }
+            catch (RuntimeException failure) { fail(failure); }
+        }, blockBatchMillis, TimeUnit.MILLISECONDS);
+    }
+
+    private void sendBlocks() {
+        if (blockTask != null) { blockTask.cancel(false); blockTask = null; }
+        byte[] frame = blocks.take();
+        if (frame == null) return;
+        blockBatches++;
+        blockBytes += frame.length;
+        enqueue("neb:block_batch", frame, context.newPromise());
     }
 
     /**
@@ -640,7 +778,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private boolean worthWaiting(long position, ByteBuf packetBody) {
         if (transitioning || passingBundle || world.dimension() != net.minecraft.world.level.Level.OVERWORLD
             || retryPlain.contains(position) || !chunkHold.mayWait(position, System.nanoTime())) return false;
-        if (clientTerrain.containsKey(position) && serverTerrain.test(position)) return false;
+        if (clientHas(position) && serverTerrain.test(position)) return false;
         long hash = snapshotHash(chunkBody(packetBody));
         // A chunk sent again because the client could not use it must not wait, and one the client stores
         // costs only a reference.
@@ -673,7 +811,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private void releaseReadyChunks() {
         if (closed || chunkHold == null || chunkHold.isEmpty() || reconfiguring) return;
         try {
-            List<HeldPacket> due = chunkHold.due(System.nanoTime(), position -> clientTerrain.containsKey(position) && serverTerrain.test(position));
+            List<HeldPacket> due = chunkHold.due(System.nanoTime(), position -> clientHas(position) && serverTerrain.test(position));
             if (due.isEmpty()) return;
             sendHeld(due);
             context.flush();
@@ -824,10 +962,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         boolean usedBaseline = false;
         var baselineWorld = baselineOffered && !retry && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
             ? net.solecraft.networkcompression.baseline.BaselineWorld.get() : null;
-        byte[] theirs = baselineWorld == null || baselineWorld.minY() != minY ? null : clientTerrain.get(position);
-        if (theirs != null) {
+        if (baselineWorld != null && baselineWorld.minY() == minY && clientHas(position)) {
             var baseline = baselineWorld.chunk(x, z);
-            if (baseline != null) {
+            byte[] theirs = baseline == null ? null : clientTerrain.get(position);
+            if (baseline != null && theirs == null) {
+                // The client vouched for the whole region: with the same digest it holds the same block terrain.
+                var check = verified(regionOfChunk(x, z));
+                if (check != null) theirs = vouched(check, x, z, baseline.fingerprint());
+            }
+            if (theirs != null) {
                 // Only parts the client holds identically may be referred to; a wrong one forces a second, full send.
                 long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(), theirs);
                 if (use != 0) {
@@ -886,7 +1029,39 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** Regions this client wants generated, most urgent first. */
     public long[] wantedRegions() { return wantedRegions; }
     /** Whether the client has reported its own terrain for this chunk. */
-    public boolean hasClientTerrain(int chunkX, int chunkZ) { return clientTerrain.containsKey(((long) chunkZ << 32) | (chunkX & 0xffffffffL)); }
+    public boolean hasClientTerrain(int chunkX, int chunkZ) { return clientHas(((long) chunkZ << 32) | (chunkX & 0xffffffffL)); }
+    private boolean clientHas(long position) {
+        return clientTerrain.containsKey(position) || clientChecks.containsKey(regionOfChunk((int) position, (int) (position >> 32)));
+    }
+    /** The client's fingerprint of a chunk of a verified region: the server's, but for the parts told per chunk. */
+    private static byte[] vouched(BaselineReport.Check check, int chunkX, int chunkZ, byte[] ours) {
+        byte[] theirs = ours.clone();
+        int side = net.solecraft.networkcompression.baseline.BaselineWorld.REGION;
+        int slot = Math.floorMod(chunkZ, side) * side + Math.floorMod(chunkX, side);
+        System.arraycopy(check.parts(), slot * ChunkCodecSupport.CHECKED_BY_CHUNK, theirs, 0, ChunkCodecSupport.CHECKED_BY_CHUNK);
+        return theirs;
+    }
+    /**
+     * The client's check of a region once its digest agrees with the server's own, or null. A different digest
+     * is disputed: the client then reports that region's chunks one by one.
+     */
+    private BaselineReport.Check verified(long region) {
+        BaselineReport.Check check = clientChecks.get(region);
+        if (check == null) return null;
+        Long ours = serverDigest.apply(region);
+        if (ours == null) return null;
+        if (ours == check.digest()) return check;
+        clientChecks.remove(region);
+        if (disputed.add(region)) {
+            regionsDisputed++;
+            // After the packet being written now, if any.
+            context.executor().execute(() -> {
+                if (closed || !disputed.contains(region)) return;
+                sendPayload("neb:baseline_dispute", out -> { out.writeInt((int) region); out.writeInt((int) (region >> 32)); });
+            });
+        }
+        return null;
+    }
     private void baselineReport(net.solecraft.networkcompression.chunkcodec.BaselineReport report) {
         if (report.wanted() != null) {
             wantedRegions = report.wanted();
@@ -894,12 +1069,26 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             for (long region : report.held()) held.add(region);
             heldRegions = held;
             clientTerrain.keySet().removeIf(chunk -> !held.contains(regionOfChunk((int) (long) chunk, (int) (chunk >> 32))));
+            clientChecks.keySet().retainAll(held);
+            disputed.retainAll(held);
+            readServerTerrain(report.held());
+        }
+        for (var check : report.checks()) {
+            if (!heldRegions.contains(check.region())) continue;
+            disputed.remove(check.region());
+            clientChecks.put(check.region(), check);
+            verified(check.region()); // disputes at once when the server already has the region
         }
         for (var chunk : report.chunks()) {
             long position = ((long) chunk.z() << 32) | (chunk.x() & 0xffffffffL);
             if (heldRegions.contains(regionOfChunk(chunk.x(), chunk.z()))
                 && (clientTerrain.size() < MAX_CLIENT_CHUNKS || clientTerrain.containsKey(position))) clientTerrain.put(position, chunk.fingerprint());
         }
+    }
+    /** The server's own copies of what the client holds, read from disk where there are any. */
+    private static void readServerTerrain(long[] regions) {
+        var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+        if (baseline != null) baseline.read(regions);
     }
     private static long regionOfChunk(int chunkX, int chunkZ) {
         return net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
@@ -1042,7 +1231,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 inboundBatches++;
             } else if (type.equals(COMPACT_AGGREGATE)) {
                 throw new DecoderException("Compact aggregate before negotiation/ACK");
-            } else if (enabled && baselineOffered && type.equals("neb:baseline_ready")) {
+            } else if (negotiated && baselineOffered && type.equals("neb:baseline_ready")) {
+                // Also before the transport is active: a rejoining client reports what it kept, so that the
+                // first chunks can already be compared with it.
                 byte[] bytes = new byte[data.readableBytes()]; data.readBytes(bytes);
                 baselineReport(net.solecraft.networkcompression.chunkcodec.BaselineReport.read(bytes));
                 releaseReadyChunks();
@@ -1251,7 +1442,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 + ", " + differingSections + " sections differed on the client"
                 + ", " + rebuildFailures + " could not be rebuilt and were sent again"
                 + (chunkHold != null ? ", " + chunkHold.released + " waited for it and " + chunkHold.timedOut + " stopped waiting" : "")
-                + ", client held " + heldRegions.size() + " regions at the end");
+                + ", client held " + heldRegions.size() + " regions at the end, " + regionsDisputed + " regions disputed");
         }
         closed = true; enabled = false;
         if (initialTerrainTimeout != null) initialTerrainTimeout.cancel(false);
@@ -1263,6 +1454,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (holdTask != null) holdTask.cancel(false);
         if (paceTask != null) paceTask.cancel(false);
         if (lightTask != null) lightTask.cancel(false);
+        if (blockTask != null) blockTask.cancel(false);
+        if (blocks != null) blocks.clear();
         if (pacer != null) pacer.clear();
         if (chunkHold != null) for (HeldPacket held : chunkHold.takeAll()) {
             held.bytes().release(); held.promise().tryFailure(new ClosedChannelException());

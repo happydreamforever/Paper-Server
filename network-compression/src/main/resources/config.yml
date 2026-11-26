@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 7
+config-version: 8
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -32,10 +32,15 @@ transport:
   # Costs server CPU and memory (about half a processor core and 1 GB for one exploring player);
   # needs chunk-codec. Set false to disable.
   baseline: true
-  # Let a new chunk wait a little while the terrain it can be compared with is still being generated (right
-  # after a join or a long teleport), where it then costs about a tenth. Only chunks the client does not
-  # already store, never the 3x3 around the player, at most 30 s each. Needs baseline.
-  near-terrain-first: true
+  # Keep every region generated for prediction on disk, so that it is generated once and only read afterwards.
+  # About 0.3 MB per region of 8x8 chunks. Needed for the full benefit of /netcomp pregenerate (docs).
+  prediction-store: true
+  # Most disk space (MB) for those copies; when full, further regions are generated again each time.
+  prediction-store-max-mb: 8000
+  # Let a new chunk wait while the terrain it can be compared with is still being generated (right after a join
+  # or a long teleport), where it then costs about a tenth. THE WORLD APPEARS LATER: up to 30 s per chunk,
+  # never for the 3x3 around the player. Needs baseline.
+  near-terrain-first: false
   # Send the movement of entities more than 24 blocks away 2.5 times a second instead of up to 20; they move
   # less smoothly at that distance. Used with clients that support inline-frames.
   pace-far-entities: true
@@ -46,10 +51,13 @@ transport:
   # updates cost. The client still lights its own block changes at once. 0-2000; 0 sends each on its own.
   # Used with clients that support it (solecraft.30+).
   light-batch-ms: 500
-  # Most chunks per second sent to each player; 0 leaves Paper's own limit (75). Lower values keep joining,
-  # teleporting and exploring within a small bandwidth budget, but terrain appears later: walking needs
-  # about 3 chunks per second at view distance 4 or 5. Applies to every player, with or without the client mod.
-  # Paper does not go below 1.
+  # How long (ms) a change of a block more than 16 blocks from the player may wait to be sent together with
+  # others, which cuts what flowing water and lava cost. Closer changes, and your own, are never delayed.
+  # 0-2000; 0 sends each at once. Used with clients that support it (solecraft.31+).
+  block-batch-ms: 500
+  # Most chunks per second sent to each player; 0 leaves Paper's own limit (75). Lower values spread the
+  # traffic of joining, teleporting and exploring over more time: THE WORLD APPEARS LATER. Applies to every
+  # player, with or without the client mod. Paper does not go below 1.
   terrain-chunks-per-second: 0
 
 # Live traffic on the server console (meant for production).

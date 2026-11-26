@@ -8,7 +8,7 @@ softdepend: [SolecraftNetworkLogging]
 commands:
   networkcompression:
     description: Show compression status and live per-player traffic
-    usage: /<command> [status|stats [player]|watch]
+    usage: /<command> [status|stats [player]|watch|baseline|pregenerate [<radius> [x z]|area <x1> <z1> <x2> <z2>|stop]]
     aliases: [netcomp]
     permission: solecraft.networkcompression.admin
 permissions:

@@ -14,6 +14,9 @@ import java.util.Map;
 import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.function.Consumer;
+import net.solecraft.networkcompression.baseline.BaselineWorld;
+import net.solecraft.networkcompression.baseline.Pregeneration;
+import net.solecraft.networkcompression.baseline.PregenerationArea;
 import net.solecraft.networkcompression.logging.ConsoleReporter;
 import net.solecraft.networkcompression.logging.DebugLog;
 import net.solecraft.networkcompression.logging.NetworkLoggingService;
@@ -160,7 +163,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                     return;
                 }
                 boolean structures = overworld.getServer().getWorldData().worldGenOptions().generateStructures();
-                net.solecraft.networkcompression.baseline.BaselineWorld.create(this, overworld.getSeed(), structures);
+                net.solecraft.networkcompression.baseline.BaselineWorld.create(this, overworld.getSeed(), structures,
+                    settings.predictionStoreBytes());
             } catch (RuntimeException | LinkageError failure) {
                 getLogger().severe("Baseline world unavailable; terrain coding continues without it: " + failure);
                 return;
@@ -172,13 +176,13 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
 
     /** Generates the regions the clients are generating themselves. */
     private void baselineTick() {
-        var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+        var baseline = BaselineWorld.get();
         if (baseline == null) return;
         var asked = new java.util.ArrayList<long[]>();
         for (Player player : getServer().getOnlinePlayers()) {
             var connection = connections.get(player.getUniqueId());
             if (connection == null || !connection.baselineOffered() || player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL) continue;
-            asked.add(net.solecraft.networkcompression.baseline.BaselineWorld.nearby(connection.wantedRegions(),
+            asked.add(BaselineWorld.nearby(connection.wantedRegions(),
                 player.getLocation().getBlockX() >> 4, player.getLocation().getBlockZ() >> 4, player.getViewDistance()));
         }
         // Each client lists its regions most urgent first: take one from every client in turn.
@@ -210,12 +214,19 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             && player.getListeningPluginChannels().contains(NebPaperConnection.INLINE_CAPABILITY);
         var codecSupport = settings.chunkCodec() && inlineCapable ? net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get() : null;
         boolean chunkCodecCapable = codecSupport != null && player.getListeningPluginChannels().contains(codecSupport.capability());
-        boolean baselineCapable = chunkCodecCapable && net.solecraft.networkcompression.baseline.BaselineWorld.get() != null
+        boolean baselineCapable = chunkCodecCapable && BaselineWorld.get() != null
             && player.getListeningPluginChannels().contains(codecSupport.baselineCapability());
         var extras = new NebPaperConnection.Extras(
             settings.compactMovement() && player.getListeningPluginChannels().contains(NebPaperConnection.MOVE_CAPABILITY),
             player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY),
-            settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis());
+            settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis(),
+            player.getListeningPluginChannels().contains(NebPaperConnection.BLOCK_BATCH_CAPABILITY) ? settings.blockBatchMillis() : 0);
+        var baseline = BaselineWorld.get();
+        if (baselineCapable && baseline != null && player.getWorld().getEnvironment() == org.bukkit.World.Environment.NORMAL) {
+            // Copies kept on disk are read while the connection is being set up, ahead of the first chunks.
+            baseline.readAround(player.getLocation().getBlockX() >> 4, player.getLocation().getBlockZ() >> 4,
+                player.getViewDistance() + 4);
+        }
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
             fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable,
             inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_BATCH_CAPABILITY), extras);
@@ -276,9 +287,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                 for (ConnectionMetrics metrics : selected) TrafficFormat.statsLines(metrics, metrics.snapshot()).forEach(sender::sendMessage);
             }
             case "baseline" -> {
-                var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+                var baseline = BaselineWorld.get();
                 sender.sendMessage(baseline == null ? "Baseline terrain prediction is off." : baseline.status());
             }
+            case "pregenerate" -> { return pregenerate(sender, Arrays.copyOfRange(args, 1, args.length)); }
             case "watch" -> {
                 if (args.length > 1) return false;
                 sender.sendMessage(reporter.toggleWatch(sender)
@@ -291,7 +303,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
 
     @Override public List<String> onTabComplete(CommandSender sender, Command command, String alias, String[] args) {
         if (!sender.hasPermission("solecraft.networkcompression.admin")) return List.of();
-        if (args.length == 1) return List.of("status", "stats", "watch", "baseline").stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
+        if (args.length == 1) return List.of("status", "stats", "watch", "baseline", "pregenerate").stream().filter(s -> s.startsWith(args[0].toLowerCase(Locale.ROOT))).toList();
+        if (args.length == 2 && args[0].equalsIgnoreCase("pregenerate")) {
+            return List.of("area", "stop").stream().filter(s -> s.startsWith(args[1].toLowerCase(Locale.ROOT))).toList();
+        }
         if (args.length == 2 && args[0].equalsIgnoreCase("stats")) {
             return getServer().getOnlinePlayers().stream().map(Player::getName)
                 .filter(name -> name.toLowerCase(Locale.ROOT).startsWith(args[1].toLowerCase(Locale.ROOT))).toList();
@@ -299,10 +314,51 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         return List.of();
     }
 
+    private Pregeneration pregeneration;
+
+    /** {@code pregenerate [<radius> [x z] | area <x1> <z1> <x2> <z2> | stop]}, in blocks of the main world. */
+    private boolean pregenerate(CommandSender sender, String[] args) {
+        boolean running = pregeneration != null && pregeneration.isRunning();
+        if (args.length == 0) {
+            sender.sendMessage(running ? "Pre-generation: " + pregeneration.progress()
+                : "Pre-generation is not running. /netcomp pregenerate <radius> [x z] | area <x1> <z1> <x2> <z2> | stop (blocks)");
+            return true;
+        }
+        if (args[0].equalsIgnoreCase("stop")) {
+            if (running) { pregeneration.stop(); sender.sendMessage("Pre-generation stopped."); }
+            else sender.sendMessage("Pre-generation is not running.");
+            return true;
+        }
+        var baseline = BaselineWorld.get();
+        if (baseline == null) { sender.sendMessage("Pre-generation needs terrain prediction (transport.baseline), which is off."); return true; }
+        if (running) { sender.sendMessage("Pre-generation is already running; /netcomp pregenerate stop ends it."); return true; }
+        var main = getServer().getWorlds().get(0);
+        String refusal = Pregeneration.refusal(main, baseline);
+        if (refusal != null) { sender.sendMessage("Pre-generation is not possible: " + refusal + "."); return true; }
+        List<Long> regions;
+        try {
+            int[] area = PregenerationArea.chunks(args, main.getSpawnLocation().getBlockX(), main.getSpawnLocation().getBlockZ());
+            if (area == null) return false;
+            regions = Pregeneration.regions(area[0], area[1], area[2], area[3]);
+        } catch (IllegalArgumentException invalid) {
+            sender.sendMessage("Cannot pre-generate that: " + invalid.getMessage() + ".");
+            return true;
+        }
+        Consumer<String> report = line -> {
+            getLogger().info(line);
+            if (sender instanceof Player player && player.isOnline()) player.sendMessage(line);
+        };
+        sender.sendMessage("Pre-generating " + regions.size() + " regions of 8x8 chunks in " + main.getName()
+            + "; chunks that already exist stay as they are.");
+        pregeneration = Pregeneration.start(this, baseline, main, regions, report);
+        return true;
+    }
+
     @Override public void onDisable() {
+        if (pregeneration != null) pregeneration.stop();
         connections.values().forEach(NebPaperConnection::close);
         connections.clear();
-        net.solecraft.networkcompression.baseline.BaselineWorld.shutdown();
+        BaselineWorld.shutdown();
         if (previousChunkSendRate != null) {
             io.papermc.paper.configuration.GlobalConfiguration.get().chunkLoadingBasic.playerMaxChunkSendRate = previousChunkSendRate;
             previousChunkSendRate = null;

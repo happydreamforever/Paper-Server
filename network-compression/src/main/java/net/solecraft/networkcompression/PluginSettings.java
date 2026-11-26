@@ -11,8 +11,11 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean consoleEnabled, int consoleIntervalSeconds, long consoleQuietBelowBytesPerSecond,
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
-                             boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis) {
-    public static final int CONFIG_VERSION = 7;
+                             boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
+                             long predictionStoreBytes, int blockBatchMillis) {
+    public static final int CONFIG_VERSION = 8;
+    /** From this version on, the settings that make terrain appear later are off unless chosen again. */
+    private static final int NO_TERRAIN_DELAY_VERSION = 8;
     /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
     public static final int RECOMMENDED_BATCH_WAIT_MS = 100;
     /** Deprecated JVM switch from 1.0.x; still honoured so old launch scripts keep recording. */
@@ -40,9 +43,12 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             clamp(config.getInt("debug.packet-recording-limit-mb", 64), 1, 4096) * MB,
             clamp(config.getInt("debug.max-file-size-mb", 64), 1, 1024) * MB,
             config.getBoolean("transport.compact-movement", true),
-            config.getBoolean("transport.near-terrain-first", true),
+            config.getBoolean("transport.near-terrain-first", false),
             config.getBoolean("transport.pace-far-entities", true),
-            clamp(config.getInt("transport.light-batch-ms", 500), 0, 2000));
+            clamp(config.getInt("transport.light-batch-ms", 500), 0, 2000),
+            config.getBoolean("transport.prediction-store", true)
+                ? clamp(config.getInt("transport.prediction-store-max-mb", 8000), 0, 1_000_000) * MB : 0,
+            clamp(config.getInt("transport.block-batch-ms", 500), 0, 2000));
     }
 
     /** True for files written by plugin 1.0.x, which had no {@code config-version}. */
@@ -69,6 +75,7 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                 else notes.add(key + " is no longer used and was removed");
             }
         }
+        if (storedVersion(stored) < NO_TERRAIN_DELAY_VERSION) notes.addAll(removeTerrainDelays(target));
         if (!stored.contains("transport.inline-frames", true)) {
             notes.add("transport.inline-frames = " + target.getBoolean("transport.inline-frames")
                 + " (new: bundles, cache references and keep-alives ride inside aggregates for solecraft.10+ clients)");
@@ -83,6 +90,25 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                 + " is now recommended for lower bandwidth (1-250 allowed). Your value was kept.");
         }
         target.set("config-version", CONFIG_VERSION);
+        return notes;
+    }
+
+    /**
+     * Turns off, once, the two settings that earlier versions recommended and that make the world appear later.
+     * Setting them again in the current file is kept.
+     */
+    private static List<String> removeTerrainDelays(Configuration target) {
+        List<String> notes = new ArrayList<>();
+        if (target.getBoolean("transport.near-terrain-first", false)) {
+            target.set("transport.near-terrain-first", false);
+            notes.add("transport.near-terrain-first: true -> false (terrain no longer waits; set it again to trade speed for traffic)");
+        }
+        double rate = target.getDouble("transport.terrain-chunks-per-second", 0);
+        if (rate > 0) {
+            target.set("transport.terrain-chunks-per-second", 0);
+            notes.add("transport.terrain-chunks-per-second: " + rate + " -> 0 (terrain is no longer slowed down; "
+                + "set it again to trade speed for traffic)");
+        }
         return notes;
     }
 

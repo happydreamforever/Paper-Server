@@ -72,6 +72,31 @@ class PluginSettingsTest {
         assertTrue(notes.contains("obsolete.setting is no longer used and was removed"), notes.toString());
     }
 
+    @Test void settingsThatMadeTerrainAppearLaterAreTurnedOffOnce() {
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 7);
+        stored.set("transport.near-terrain-first", true);
+        stored.set("transport.terrain-chunks-per-second", 3);
+        YamlConfiguration target = bundledDefaults();
+        List<String> notes = PluginSettings.migrate(stored, target);
+        assertFalse(PluginSettings.read(target).nearTerrainFirst());
+        assertEquals(0, target.getDouble("transport.terrain-chunks-per-second"));
+        assertEquals(2, notes.stream().filter(note -> note.contains(" -> ")).count(), notes.toString());
+
+        stored.set("config-version", PluginSettings.CONFIG_VERSION);
+        YamlConfiguration chosenAgain = bundledDefaults();
+        PluginSettings.migrate(stored, chosenAgain);
+        assertTrue(PluginSettings.read(chosenAgain).nearTerrainFirst(), "a choice made in the current layout is kept");
+        assertEquals(3, chosenAgain.getDouble("transport.terrain-chunks-per-second"));
+    }
+
+    @Test void terrainCopiesHaveASizeLimitAndCanBeTurnedOff() {
+        assertEquals(8_000_000_000L, PluginSettings.read(new YamlConfiguration()).predictionStoreBytes());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.prediction-store", false);
+        assertEquals(0, PluginSettings.read(config).predictionStoreBytes());
+    }
+
     @Test void legacyConfigChoicesMoveToTheirNewKeys() {
         YamlConfiguration legacy = new YamlConfiguration();
         legacy.set("transport.enabled", false);
