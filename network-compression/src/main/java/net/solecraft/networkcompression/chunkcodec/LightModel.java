@@ -63,6 +63,75 @@ final class LightModel {
         }
     }
 
+    /** Whether the array at {@code from} is dark everywhere or fully lit everywhere. */
+    static boolean uniform(byte[] b, int from) {
+        byte first = b[from];
+        if (first != 0 && first != -1) return false;
+        for (int i = 1; i < ARRAY_BYTES; i++) if (b[from + i] != first) return false;
+        return true;
+    }
+
+    private record BlockEntity(int y, int xz, int type, byte[] bytes) {}
+
+    /**
+     * Writes a block entity list in one form: ordered by position and type, with the keys of every compound
+     * sorted. Game servers and clients otherwise write the same data in different orders.
+     */
+    static void canonicalBlockEntities(byte[] b, int start, int end, ChunkBodyCodec.Out out) {
+        ChunkBodyCodec.Reader r = new ChunkBodyCodec.Reader(b, start, end);
+        int count = r.varint();
+        if (count < 0 || count > 65536) throw new IllegalArgumentException("block entities");
+        List<BlockEntity> list = new ArrayList<>();
+        for (int i = 0; i < count; i++) {
+            ChunkBodyCodec.Out one = new ChunkBodyCodec.Out();
+            int xz = r.u8(), high = r.u8(), low = r.u8(), type = r.varint();
+            one.u8(xz);
+            one.u8(high);
+            one.u8(low);
+            one.varint(type);
+            int tag = r.u8();
+            one.u8(tag);
+            if (tag != 0) writePayload(r, tag, 0, one);
+            list.add(new BlockEntity((short) (high << 8 | low), xz, type, one.toArray()));
+        }
+        if (r.p != end) throw new IllegalArgumentException("block entities");
+        list.sort(java.util.Comparator.<BlockEntity>comparingInt(BlockEntity::y).thenComparingInt(BlockEntity::xz).thenComparingInt(BlockEntity::type));
+        out.varint(count);
+        for (BlockEntity entity : list) out.bytes(entity.bytes(), 0, entity.bytes().length);
+    }
+
+    private record Entry(byte[] name, byte[] bytes) {}
+
+    private static void writePayload(ChunkBodyCodec.Reader r, int type, int depth, ChunkBodyCodec.Out out) {
+        if (depth > 64) throw new IllegalArgumentException("nbt depth");
+        if (type == 10) {
+            List<Entry> entries = new ArrayList<>();
+            for (int tag = r.u8(); tag != 0; tag = r.u8()) {
+                ChunkBodyCodec.Out one = new ChunkBodyCodec.Out();
+                one.u8(tag);
+                int from = r.p, length = r.u16(r.skip(2));
+                r.skip(length);
+                one.bytes(r.b, from, r.p - from);
+                byte[] name = java.util.Arrays.copyOfRange(r.b, from + 2, r.p);
+                writePayload(r, tag, depth + 1, one);
+                entries.add(new Entry(name, one.toArray()));
+            }
+            entries.sort((a, c) -> java.util.Arrays.compareUnsigned(a.name(), c.name()));
+            for (Entry entry : entries) out.bytes(entry.bytes(), 0, entry.bytes().length);
+            out.u8(0);
+        } else if (type == 9) {
+            int element = r.u8(), from = r.skip(4), n = r.int32(from);
+            if (n < 0) throw new IllegalArgumentException("nbt list");
+            out.u8(element);
+            out.bytes(r.b, from, 4);
+            for (int i = 0; i < n; i++) writePayload(r, element, depth + 1, out);
+        } else {
+            int from = r.p;
+            skipPayload(r, type, depth);
+            out.bytes(r.b, from, r.p - from);
+        }
+    }
+
     private static void skipNbt(ChunkBodyCodec.Reader r) {
         int type = r.u8();
         if (type != 0) skipPayload(r, type, 0);

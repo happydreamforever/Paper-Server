@@ -19,22 +19,23 @@ import java.util.Map;
  * fall back to the ordinary packet when that returns {@code null}.
  */
 public final class ChunkBodyCodec {
-    public static final int FORMAT = 5;
+    public static final int FORMAT = 6;
     /** Stream marker for chunks coded as differences from a baseline chunk body (the client's own world generation). */
-    public static final int BASELINE_FORMAT = 7;
+    public static final int BASELINE_FORMAT = 8;
     /**
      * The first byte of a stream holds the format in its low four bits; these flags above it spare a few bytes
-     * on every chunk: the light may be taken from the baseline, every section may, and the heightmaps are the
-     * usual three computed from the blocks.
+     * on every chunk: the light arrays may be taken from the baseline, every section may, the heightmaps are
+     * the usual three computed from the blocks, and the block entities and light masks may be taken too.
      */
-    private static final int FORMAT_BITS = 15, LIGHT_TRUSTED = 16, ALL_TRUSTED = 32, USUAL_HEIGHTMAPS = 64;
+    private static final int FORMAT_BITS = 15, LIGHT_TRUSTED = 16, ALL_TRUSTED = 32, USUAL_HEIGHTMAPS = 64, REST_TRUSTED = 128;
     /** World surface, motion blocking and motion blocking without leaves: the heightmaps a client receives. */
     private static final int[] USUAL_TYPES = {1, 4, 5};
     /**
      * Which parts of the baseline body a baseline stream relies on: bit {@code i} for the blocks and biomes
-     * of section {@code i}, and {@link #USE_LIGHT} for everything after the sections.
+     * of section {@code i}, {@link #USE_LIGHT} for the light arrays and {@link #USE_REST} for the block entities
+     * and light masks.
      */
-    public static final long USE_LIGHT = 1L << 63, USE_ALL_SECTIONS = ~USE_LIGHT;
+    public static final long USE_LIGHT = 1L << 63, USE_REST = 1L << 62, USE_ALL_SECTIONS = ~(USE_LIGHT | USE_REST);
     static final int CELLS = 4096;
     private static final long SCALE = 1L << 30;
     private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
@@ -331,7 +332,12 @@ public final class ChunkBodyCodec {
         }
         out.varint(sections.len);
         out.bytes(sections.buf, 0, sections.len);
-        out.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
+        LightModel.Tail tail = LightModel.parse(body, parsed.tailStart, parsed.end);
+        if (tail == null) out.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
+        else {
+            LightModel.canonicalBlockEntities(body, tail.beStart, tail.beEnd, out);
+            out.bytes(body, tail.beEnd, parsed.end - tail.beEnd);
+        }
         return out.toArray();
     }
 
@@ -433,7 +439,7 @@ public final class ChunkBodyCodec {
         final Bit[] cellDiffers = new Bit[64];
         /** Codes light arrays as the cells that differ from the baseline's. */
         final LightFrame.Model lightCells = new LightFrame.Model();
-        final Bit[] sectionSame = bits(2), lightSame = bits(4), flags = bits(8);
+        final Bit[] sectionSame = bits(2), lightSame = bits(4), flags = bits(8), lightUniform = bits(2), lightFull = bits(2);
         final Map<Long, Adaptive> adaptive = new HashMap<>();
     }
 
@@ -478,7 +484,8 @@ public final class ChunkBodyCodec {
             long mask = kind == 0 ? tail.skyMask : tail.blockMask;
             if ((mask >>> bit & 1) == 0) return -1;
             int index = Long.bitCount(mask & ((1L << bit) - 1)) + (kind == 0 ? 0 : Long.bitCount(tail.skyMask));
-            return tail.arrayStart[index];
+            // Arrays of one value are never referred to: they cost next to nothing, and the fingerprint skips them.
+            return LightModel.uniform(body, tail.arrayStart[index]) ? -1 : tail.arrayStart[index];
         }
     }
 
@@ -681,6 +688,7 @@ public final class ChunkBodyCodec {
         long unusable = base == null ? 0 : ~use & ((1L << Math.min(parsed.sections.size(), 62)) - 1);
         int head = base != null ? BASELINE_FORMAT : FORMAT;
         if (base != null && (use & USE_LIGHT) != 0) head |= LIGHT_TRUSTED;
+        if (base != null && (use & USE_REST) != 0) head |= REST_TRUSTED;
         if (base != null && unusable == 0) head |= ALL_TRUSTED;
         if (usual) head |= USUAL_HEIGHTMAPS;
         raw.u8(head);
@@ -744,19 +752,20 @@ public final class ChunkBodyCodec {
             raw.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
         } else {
             raw.u8(1);
-            // Everything after the sections belongs to the same half of the fingerprint.
+            // Light arrays and the rest after the sections are trusted separately.
             Base lit = base != null && (use & USE_LIGHT) != 0 && base.tail != null ? base : null;
+            Base rest = base != null && (use & USE_REST) != 0 && base.tail != null ? base : null;
             boolean sameEntities = false, sameMasks = false;
-            if (lit != null) {
-                sameEntities = same(body, tail.beStart, tail.beEnd, lit.body, lit.tail.beStart, lit.tail.beEnd);
+            if (rest != null) {
+                sameEntities = same(body, tail.beStart, tail.beEnd, rest.body, rest.tail.beStart, rest.tail.beEnd);
                 state.flags[F_ENTITIES].write(coder, sameEntities);
             }
             if (!sameEntities) {
                 raw.varint(tail.beEnd - tail.beStart);
                 raw.bytes(body, tail.beStart, tail.beEnd - tail.beStart);
             }
-            if (lit != null) {
-                sameMasks = same(body, tail.beEnd, tail.masksEnd, lit.body, lit.tail.beEnd, lit.tail.masksEnd);
+            if (rest != null) {
+                sameMasks = same(body, tail.beEnd, tail.masksEnd, rest.body, rest.tail.beEnd, rest.tail.masksEnd);
                 state.flags[F_MASKS].write(coder, sameMasks);
             }
             if (!sameMasks) {
@@ -1035,8 +1044,9 @@ public final class ChunkBodyCodec {
             if (baseline == null) throw new IllegalArgumentException("baseline needed");
             use = ~((flags & ALL_TRUSTED) != 0 ? 0 : raw.varlong()) & USE_ALL_SECTIONS;
             if ((flags & LIGHT_TRUSTED) != 0) use |= USE_LIGHT;
+            if ((flags & REST_TRUSTED) != 0) use |= USE_REST;
             base = new Base(baseline);
-        } else if (format != FORMAT || (flags & (LIGHT_TRUSTED | ALL_TRUSTED)) != 0) throw new IllegalArgumentException("format");
+        } else if (format != FORMAT || (flags & (LIGHT_TRUSTED | ALL_TRUSTED | REST_TRUSTED)) != 0) throw new IllegalArgumentException("format");
         boolean usual = (flags & USUAL_HEIGHTMAPS) != 0;
         boolean recomputed = usual || raw.u8() == 1;
         int hmCount = 0;
@@ -1119,16 +1129,17 @@ public final class ChunkBodyCodec {
             tailOut.bytes(encoded, tailFrom, tailLength);
         } else if (lightMode == 1) {
             Base lit = base != null && (use & USE_LIGHT) != 0 && base.tail != null ? base : null;
-            if (lit != null && state.flags[F_ENTITIES].read(coder)) {
-                tailOut.bytes(lit.body, lit.tail.beStart, lit.tail.beEnd - lit.tail.beStart);
+            Base rest = base != null && (use & USE_REST) != 0 && base.tail != null ? base : null;
+            if (rest != null && state.flags[F_ENTITIES].read(coder)) {
+                tailOut.bytes(rest.body, rest.tail.beStart, rest.tail.beEnd - rest.tail.beStart);
             } else {
                 int beLength = raw.varint();
                 tailOut.bytes(encoded, raw.skip(beLength), beLength);
             }
             byte[] masks = encoded;
             int masksFrom, masksLength;
-            if (lit != null && state.flags[F_MASKS].read(coder)) {
-                masks = lit.body; masksFrom = lit.tail.beEnd; masksLength = lit.tail.masksEnd - lit.tail.beEnd;
+            if (rest != null && state.flags[F_MASKS].read(coder)) {
+                masks = rest.body; masksFrom = rest.tail.beEnd; masksLength = rest.tail.masksEnd - rest.tail.beEnd;
             } else {
                 masksLength = raw.varint();
                 masksFrom = raw.skip(masksLength);
@@ -1172,6 +1183,9 @@ public final class ChunkBodyCodec {
             for (int bit = 0; bit < 64; bit++) {
                 if ((mask >>> bit & 1) == 0) continue;
                 int at = tail.arrayStart[array++];
+                boolean uniform = LightModel.uniform(body, at);
+                state.lightUniform[kind].write(coder, uniform);
+                if (uniform) { state.lightFull[kind].write(coder, body[at] != 0); continue; }
                 int known = lit == null ? -1 : lit.light(kind, bit);
                 if (known >= 0) {
                     boolean identical = same(body, at, at + LightModel.ARRAY_BYTES, lit.body, known, known + LightModel.ARRAY_BYTES);
@@ -1205,6 +1219,11 @@ public final class ChunkBodyCodec {
             for (int bit = 0; bit < 64; bit++) {
                 if ((mask >>> bit & 1) == 0) continue;
                 out.varint(LightModel.ARRAY_BYTES);
+                if (state.lightUniform[kind].read(coder)) {
+                    int value = state.lightFull[kind].read(coder) ? 0xFF : 0;
+                    for (int i = 0; i < LightModel.ARRAY_BYTES; i++) out.u8(value);
+                    continue;
+                }
                 int known = lit == null ? -1 : lit.light(kind, bit);
                 if (known >= 0) {
                     boolean identical = state.lightSame[kind * 2 + previousSame].read(coder);

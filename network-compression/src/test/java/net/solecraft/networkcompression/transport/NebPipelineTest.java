@@ -8,6 +8,11 @@ import java.util.concurrent.TimeUnit;
 import io.papermc.paper.configuration.NetworkCompressionTestConfiguration;
 import net.minecraft.SharedConstants;
 import net.minecraft.core.RegistryAccess;
+import net.solecraft.networkcompression.chunkcodec.BaselineReport;
+import net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport;
+import net.minecraft.core.BlockPos;
+import net.minecraft.world.level.block.Blocks;
+import net.minecraft.world.level.ChunkPos;
 import net.minecraft.network.*;
 import net.minecraft.network.protocol.Packet;
 import net.minecraft.network.protocol.PacketFlow;
@@ -593,7 +598,7 @@ class NebPipelineTest {
         drainOutbound();
         channel.pipeline().remove(NebPaperConnection.NAME);
         handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
-            true, true, false, false, new NebPaperConnection.Extras(false, true));
+            true, true, false, false, new NebPaperConnection.Extras(false, true, false, false));
         channel.runPendingTasks();
         Payload register = readOutbound();
         assertTrue(new String(register.data(), java.nio.charset.StandardCharsets.UTF_8).contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY));
@@ -610,10 +615,54 @@ class NebPipelineTest {
             assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         }
     }
+    @Test void aChunkWaitsForTheClientsTerrainAndWhatFollowsItWaitsToo() throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, true, false));
+        handler.serverTerrain(position -> true);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(new ClientboundSetChunkCacheCenterPacket(0, 0));
+            channel.writeOutbound(encodedChunk(5, 0, codecFixture()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(new BlockPos(83, 70, 2), Blocks.STONE.defaultBlockState()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(new BlockPos(-3, 70, 2), Blocks.STONE.defaultBlockState()));
+            // Only the packets about other chunks go; chunk 5,0 and its block update wait.
+            assertEquals(List.of("minecraft:set_chunk_cache_center", "minecraft:block_update"),
+                entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // The client reports its terrain for that chunk.
+            byte[] print = new byte[ChunkCodecSupport.FINGERPRINT_HEAD];
+            byte[] report = new BaselineReport(new long[] {0}, new long[] {0}, List.of(new BaselineReport.Chunk(5, 0, print))).write();
+            receive("neb:baseline_ready", out -> out.writeBytes(report));
+            assertEquals(List.of("neb:chunk_v2", "minecraft:block_update"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+    }
+    @Test void aForgottenChunkThatWasStillWaitingIsNeverSent() throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, true, false));
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(new ClientboundSetChunkCacheCenterPacket(0, 0));
+            var chunk = encodedChunk(5, 0, codecFixture());
+            channel.writeOutbound(chunk);
+            channel.writeOutbound(new ClientboundForgetLevelChunkPacket(new ChunkPos(5, 0)));
+            assertEquals(0, chunk.refCnt());
+            assertEquals(List.of("minecraft:set_chunk_cache_center", "minecraft:forget_level_chunk"),
+                entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+    }
     @Test void compactMovementFramesBecomeVanillaPacketsInOrder() {
         drainOutbound(); channel.pipeline().remove(NebPaperConnection.NAME);
         handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), true, true, true,
-            false, false, false, false, new NebPaperConnection.Extras(true, false));
+            false, false, false, false, new NebPaperConnection.Extras(true, false, false, false));
         channel.runPendingTasks();
         assertTrue(new String(readOutbound().data(), java.nio.charset.StandardCharsets.UTF_8).contains(NebPaperConnection.MOVE_CAPABILITY));
         negotiateFields(readOutbound(), 3);

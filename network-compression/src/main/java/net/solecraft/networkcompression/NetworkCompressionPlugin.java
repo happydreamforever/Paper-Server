@@ -34,7 +34,6 @@ import org.bukkit.event.Listener;
 import org.bukkit.event.player.PlayerChangedWorldEvent;
 import org.bukkit.event.player.PlayerJoinEvent;
 import org.bukkit.event.player.PlayerQuitEvent;
-import org.bukkit.event.player.PlayerTeleportEvent;
 import org.bukkit.event.player.PlayerRespawnEvent;
 import org.bukkit.plugin.java.JavaPlugin;
 
@@ -91,7 +90,6 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             getLogger().info("ByteCounter is also installed; it supplies separate diagnostic measurements.");
         }
         if (transportEnabled && settings.chunkCodec() && getConfig().getBoolean("transport.baseline", true)) {
-            if (settings.nearTerrainFirst()) terrainHold = new net.solecraft.networkcompression.baseline.TerrainHold(message -> getLogger().info(message));
             startBaseline();
         }
         limitTerrainRate(getConfig().getDouble("transport.terrain-chunks-per-second", 0));
@@ -131,9 +129,6 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             + "; your settings were kept (old file: " + backup.getName() + ").");
         notes.forEach(note -> getLogger().warning("  " + note));
     }
-
-    /** Sends far terrain later after joins and teleports; null when switched off or without prediction. */
-    private net.solecraft.networkcompression.baseline.TerrainHold terrainHold;
 
     /** Paper's own per-player chunk send limit before this plugin changed it, or null when it was left alone. */
     private Double previousChunkSendRate;
@@ -175,7 +170,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         });
     }
 
-    /** Generates the regions the clients are generating themselves, and widens any held send distance. */
+    /** Generates the regions the clients are generating themselves. */
     private void baselineTick() {
         var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
         if (baseline == null) return;
@@ -194,7 +189,6 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
         baseline.players(asked.size());
         if (!asked.isEmpty()) baseline.want(wanted.stream().map(key -> new long[] {(int) (long) key, (int) (key >> 32)}).toList());
-        if (terrainHold != null) terrainHold.tick(getServer()::getPlayer);
     }
 
     private void attach(Player player) {
@@ -220,7 +214,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             && player.getListeningPluginChannels().contains(codecSupport.baselineCapability());
         var extras = new NebPaperConnection.Extras(
             settings.compactMovement() && player.getListeningPluginChannels().contains(NebPaperConnection.MOVE_CAPABILITY),
-            player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY));
+            player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY),
+            settings.nearTerrainFirst(), settings.paceFarEntities());
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
             fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable,
             inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_DELTA_CAPABILITY), extras);
@@ -231,28 +226,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
     public void join(PlayerJoinEvent event) { attach(event.getPlayer()); }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    public void joined(PlayerJoinEvent event) { holdFarTerrain(event.getPlayer(), event.getPlayer().getWorld()); }
-
-    @EventHandler(priority = EventPriority.MONITOR, ignoreCancelled = true)
-    public void teleported(PlayerTeleportEvent event) {
-        var from = event.getFrom();
-        var to = event.getTo();
-        if (to.getWorld() == null) return;
-        // Short hops stay inside terrain both sides already hold.
-        if (from.getWorld() == to.getWorld() && Math.abs(from.getX() - to.getX()) < 96 && Math.abs(from.getZ() - to.getZ()) < 96) return;
-        holdFarTerrain(event.getPlayer(), to.getWorld());
-    }
-
-    private void holdFarTerrain(Player player, org.bukkit.World world) {
-        var connection = connections.get(player.getUniqueId());
-        if (terrainHold != null && connection != null && world.getEnvironment() == org.bukkit.World.Environment.NORMAL) {
-            terrainHold.start(player, connection);
-        }
-    }
-
-    @EventHandler(priority = EventPriority.MONITOR)
     public void quit(PlayerQuitEvent event) {
-        if (terrainHold != null) terrainHold.forget(event.getPlayer().getUniqueId());
         NebPaperConnection connection = connections.remove(event.getPlayer().getUniqueId());
         if (connection != null) connection.close();
     }
@@ -264,10 +238,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
     }
 
     @EventHandler(priority = EventPriority.MONITOR)
-    public void respawned(PlayerPostRespawnEvent event) {
-        worldChanged(event.getPlayer());
-        holdFarTerrain(event.getPlayer(), event.getPlayer().getWorld());
-    }
+    public void respawned(PlayerPostRespawnEvent event) { worldChanged(event.getPlayer()); }
 
     @EventHandler(priority = EventPriority.MONITOR)
     public void worldChanged(PlayerChangedWorldEvent event) { worldChanged(event.getPlayer()); }
@@ -329,8 +300,6 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
     }
 
     @Override public void onDisable() {
-        if (terrainHold != null) terrainHold.releaseAll(getServer()::getPlayer);
-        terrainHold = null;
         connections.values().forEach(NebPaperConnection::close);
         connections.clear();
         net.solecraft.networkcompression.baseline.BaselineWorld.shutdown();

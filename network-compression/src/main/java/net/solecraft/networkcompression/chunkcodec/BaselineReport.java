@@ -7,8 +7,8 @@ import java.util.List;
 /**
  * What a client says about the baseline terrain it generates itself (neb:baseline_ready, client to server).
  * <ul>
- * <li>When they changed: the regions it wants generated, most urgent first (the server generates the same
- * ones), and the regions it holds now (fingerprints of any other region are void).</li>
+ * <li>When they changed: the regions it has generated or is generating, in that order (the server generates
+ * the same ones in the same order), and the regions it holds now (fingerprints of any other region are void).</li>
  * <li>Fingerprints of chunks it holds and the server may be about to send; each chunk is reported once.</li>
  * </ul>
  * A region key has z in the high and x in the low 32 bits. A fingerprint is laid out as

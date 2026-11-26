@@ -81,7 +81,7 @@ class ChunkBodyCodecTest {
         return out;
     }
 
-    private static final long BOTH = ChunkBodyCodec.USE_ALL_SECTIONS | ChunkBodyCodec.USE_LIGHT;
+    private static final long BOTH = ChunkBodyCodec.USE_ALL_SECTIONS | ChunkBodyCodec.USE_LIGHT | ChunkBodyCodec.USE_REST;
 
     @Test void baselineGoldenIsStable() throws Exception {
         byte[] encoded = codec.encodeVerified(fixtures.get(0), MIN_Y, goldenBaseline(fixtures.get(0)), BOTH);
@@ -100,7 +100,7 @@ class ChunkBodyCodecTest {
             assertNotNull(encoded);
             assertArrayEquals(body, codec.decode(encoded, MIN_Y, body));
             assertTrue(encoded.length < 24, "identical chunk took " + encoded.length + " bytes");
-            for (long use : new long[] {ChunkBodyCodec.USE_ALL_SECTIONS, ChunkBodyCodec.USE_LIGHT, 0b101010101L}) {
+            for (long use : new long[] {ChunkBodyCodec.USE_ALL_SECTIONS, ChunkBodyCodec.USE_LIGHT, ChunkBodyCodec.USE_REST, 0b101010101L}) {
                 byte[] partial = codec.encodeVerified(body, MIN_Y, body, use);
                 assertNotNull(partial);
                 assertArrayEquals(body, codec.decode(partial, MIN_Y, body));
@@ -142,7 +142,7 @@ class ChunkBodyCodecTest {
             .filter(b -> ChunkBodyCodec.parse(b).sections.stream().anyMatch(s -> s.block.bits != 0)).findFirst().orElseThrow();
         byte[] mine = ChunkCodecSupport.fingerprint(body);
         long all = ChunkCodecSupport.trusted(mine, mine);
-        assertEquals(ChunkBodyCodec.USE_LIGHT | 0xffffffL, all);
+        assertEquals(ChunkBodyCodec.USE_LIGHT | ChunkBodyCodec.USE_REST | 0xffffffL, all);
         var sections = ChunkBodyCodec.parse(body).sections;
         int mixed = 0;
         while (sections.get(mixed).block.bits == 0) mixed++;
@@ -208,7 +208,7 @@ class ChunkBodyCodecTest {
         System.out.println("capability " + name);
         assertTrue(name.startsWith(ChunkCodecSupport.CAPABILITY_PREFIX));
         assertEquals(ChunkCodecSupport.CAPABILITY_PREFIX.length() + 16, name.length());
-        assertEquals("neb:chunk_codec_v1/c2618deb0939725c", name, "the client test pins the same name");
+        assertEquals("neb:chunk_codec_v1/ab5f046a112e90e4", name, "the client test pins the same name");
         assertEquals(name, ChunkCodecSupport.load(info).capability());
     }
 

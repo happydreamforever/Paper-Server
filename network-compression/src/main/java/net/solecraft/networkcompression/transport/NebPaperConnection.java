@@ -52,8 +52,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** The client stores every coded chunk it is sent, so it need not announce each one back. */
     public static final String IMPLICIT_CACHE_CAPABILITY = "neb:implicit_cache_v1";
     /** Later client abilities, decided at install time from the client's advertisement and config. */
-    public record Extras(boolean moveCodec, boolean implicitCache) {
-        public static final Extras NONE = new Extras(false, false);
+    public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities) {
+        public static final Extras NONE = new Extras(false, false, false, false);
     }
     /** Most chunk fingerprints kept for one client: more than the regions it holds cover. */
     private static final int MAX_CLIENT_CHUNKS = 4096;
@@ -148,10 +148,22 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** Positions whose predicted chunk the client could not rebuild: sent again without prediction. */
     private final Set<Long> retryPlain = new HashSet<>();
     private long rebuildFailures;
-    /** Chunks sent as cache references and in coded form; read by the server thread. */
-    private volatile long cachedSent, freshSent;
-    public long cachedChunks() { return cachedSent; }
-    public long freshChunks() { return freshSent; }
+    /** Gathers the movement of far entities; null when switched off. */
+    private EntityPacer pacer;
+    private io.netty.util.concurrent.ScheduledFuture<?> paceTask;
+    private static final long PACE_CHECK_MS = 100;
+    /** Chunks waiting for the terrain to compare with, with the packets that follow them; null when switched off. */
+    private ChunkHold<HeldPacket> chunkHold;
+    private boolean releasingChunks;
+    private io.netty.util.concurrent.ScheduledFuture<?> holdTask;
+    private static final long HOLD_CHECK_MS = 250;
+    /** Whether the server holds its own copy of a chunk's baseline terrain. */
+    private java.util.function.LongPredicate serverTerrain = position -> {
+        var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+        return baseline != null && baseline.isReady(net.solecraft.networkcompression.baseline.BaselineWorld.regionOf((int) position),
+            net.solecraft.networkcompression.baseline.BaselineWorld.regionOf((int) (position >> 32)));
+    };
+    void serverTerrain(java.util.function.LongPredicate ready) { serverTerrain = ready; }
     private MoveCodec moves;
     private boolean implicitCache;
     private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, differingSections;
@@ -243,6 +255,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (inlineCapable && lightCapable) handler.lightState = new net.solecraft.networkcompression.chunkcodec.LightState();
         if (handler.fieldsOffered && extras.moveCodec()) handler.moves = new MoveCodec();
         handler.implicitCache = handler.chunkCodec && extras.implicitCache();
+        if (handler.baselineOffered && extras.waitForTerrain()) handler.chunkHold = new ChunkHold<>();
+        if (inlineCapable && extras.paceEntities()) handler.pacer = new EntityPacer();
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -331,6 +345,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         try { type = outboundTypes.get(VarInt.read(copy)); }
         catch (RuntimeException invalid) { flushPending(); ctx.write(message, promise); return; }
         if (holdInitialTerrain(source, type, promise)) return;
+        // The centre of the client's view, also from packets sent before the transport is active.
+        if (chunkHold != null && "minecraft:set_chunk_cache_center".equals(type)) {
+            FriendlyByteBuf in = new FriendlyByteBuf(copy.duplicate());
+            chunkHold.center(in.readVarInt(), in.readVarInt());
+        }
+        if (chunkHold != null && enabled && !releasingChunks && type != null && holdForTerrain(type, source, copy, promise)) return;
+        if (pacer != null && enabled && type != null && EntityPacer.concerns(type) && pace(type, source, copy, promise)) return;
         recordPacket("original_packet_with_id", "s2c", type, source);
         boolean chunkPacket = "minecraft:level_chunk_with_light".equals(type);
         if (chunkPacket) {
@@ -494,6 +515,138 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             try { flushPending(); context.flush(); } catch (RuntimeException failure) { fail(failure); }
         }, options.batchWaitMillis(), TimeUnit.MILLISECONDS);
     }
+    /** Gathers a far entity's movement; true when this packet was taken and needs no sending of its own. */
+    private boolean pace(String type, ByteBuf source, ByteBuf packetBody, ChannelPromise promise) {
+        if (passingBundle && !inlineBundle) return false;
+        byte[] body = new byte[packetBody.readableBytes()];
+        packetBody.getBytes(packetBody.readerIndex(), body);
+        List<EntityPacer.Packet> first = new ArrayList<>();
+        boolean taken;
+        try {
+            taken = pacer.take(type, body, listener.player.getX(), listener.player.getZ(), System.nanoTime(), !passingBundle, first);
+        } catch (RuntimeException unexpected) {
+            return false; // an unforeseen form of a packet goes as it is
+        }
+        send(first);
+        if (!taken) return false;
+        source.release();
+        promise.trySuccess();
+        if (paceTask == null) paceTask = context.executor().scheduleAtFixedRate(this::releaseMovement,
+            PACE_CHECK_MS, PACE_CHECK_MS, TimeUnit.MILLISECONDS);
+        return true;
+    }
+    private void send(java.util.Collection<EntityPacer.Packet> packets) {
+        for (EntityPacer.Packet packet : packets) enqueue(packet.type(), packet.body(), context.newPromise());
+    }
+    private void releaseMovement() {
+        if (closed || !enabled || reconfiguring || transitioning || passingBundle || !pacer.isWaiting()) return;
+        try { send(pacer.due(System.nanoTime())); }
+        catch (RuntimeException failure) { fail(failure); }
+    }
+    /**
+     * Keeps back a chunk that will soon be much cheaper to send, and every packet about it until it goes.
+     * True when this packet was kept.
+     */
+    private boolean holdForTerrain(String type, ByteBuf source, ByteBuf packetBody, ChannelPromise promise) {
+        int start = packetBody.readerIndex(), length = packetBody.readableBytes();
+        long position;
+        switch (type) {
+            case "minecraft:respawn", "minecraft:start_configuration", "minecraft:login" -> {
+                // Another world: what is waiting must never arrive in it.
+                discard(chunkHold.takeAll());
+                return false;
+            }
+            case "minecraft:forget_level_chunk" -> {
+                if (length == 8) discard(chunkHold.take(packetBody.getLong(start)));
+                return false;
+            }
+            case "minecraft:level_chunk_with_light" -> {
+                if (length <= 8) return false;
+                position = position(packetBody.getInt(start), packetBody.getInt(start + 4));
+                if (!chunkHold.holds(position) && !worthWaiting(position, packetBody)) return false;
+                if (chunkHold.holds(position)) chunkHold.append(position, new HeldPacket(source, promise));
+                else chunkHold.add(position, new HeldPacket(source, promise), System.nanoTime());
+                if (holdTask == null) holdTask = context.executor().scheduleAtFixedRate(this::releaseReadyChunks,
+                    HOLD_CHECK_MS, HOLD_CHECK_MS, TimeUnit.MILLISECONDS);
+                return true;
+            }
+            case "minecraft:chunks_biomes" -> {
+                if (chunkHold.isEmpty()) return false;
+                FriendlyByteBuf in = new FriendlyByteBuf(packetBody.duplicate());
+                for (int n = in.readVarInt(); n > 0 && n <= 4096; n--) {
+                    long chunk = in.readLong();
+                    in.skipBytes(in.readVarInt());
+                    sendHeld(chunkHold.take(chunk));
+                }
+                return false;
+            }
+            case "minecraft:light_update" -> {
+                if (chunkHold.isEmpty()) return false;
+                FriendlyByteBuf in = new FriendlyByteBuf(packetBody.duplicate());
+                position = position(in.readVarInt(), in.readVarInt());
+            }
+            case "minecraft:block_update", "minecraft:block_entity_data", "minecraft:block_event" -> {
+                if (chunkHold.isEmpty() || length < 8) return false;
+                long block = packetBody.getLong(start); // x in the top 26 bits, then z in 26, then y
+                position = position((int) (block >> 38) >> 4, (int) (block << 26 >> 38) >> 4);
+            }
+            case "minecraft:section_blocks_update" -> {
+                if (chunkHold.isEmpty() || length < 8) return false;
+                long section = packetBody.getLong(start); // x in the top 22 bits, then z in 22, then y
+                position = position((int) (section >> 42), (int) (section << 22 >> 42));
+            }
+            default -> { return false; }
+        }
+        if (!chunkHold.holds(position)) return false;
+        // A bundle must stay whole, so the chunk goes first.
+        if (passingBundle) { sendHeld(chunkHold.take(position)); return false; }
+        chunkHold.append(position, new HeldPacket(source, promise));
+        return true;
+    }
+    private static long position(int x, int z) { return ((long) z << 32) | (x & 0xffffffffL); }
+    /** A new overworld chunk, away from the player, that is neither stored by the client nor predictable yet. */
+    private boolean worthWaiting(long position, ByteBuf packetBody) {
+        if (transitioning || passingBundle || world.dimension() != net.minecraft.world.level.Level.OVERWORLD
+            || retryPlain.contains(position) || !chunkHold.mayWait(position, System.nanoTime())) return false;
+        if (clientTerrain.containsKey(position) && serverTerrain.test(position)) return false;
+        long hash = snapshotHash(chunkBody(packetBody));
+        // A chunk sent again because the client could not use it must not wait, and one the client stores
+        // costs only a reference.
+        return !suppressed.contains(hash) && !announced.contains(hash) && (bloom == null || !bloom.mightContain(hash));
+    }
+    /** Writes held packets as if they arrived now. */
+    private void sendHeld(List<HeldPacket> packets) {
+        if (packets.isEmpty()) return;
+        boolean nested = releasingChunks;
+        releasingChunks = true;
+        try {
+            for (HeldPacket held : packets) {
+                if (closed) { discard(List.of(held)); continue; }
+                try { write(context, held.bytes(), held.promise()); }
+                catch (Exception failure) {
+                    if (held.bytes().refCnt() > 0) held.bytes().release();
+                    held.promise().tryFailure(failure);
+                    fail(failure);
+                }
+            }
+        } finally { releasingChunks = nested; }
+    }
+    /** Packets that no longer matter: the client never saw the chunk they belong to. */
+    private static void discard(List<HeldPacket> packets) {
+        for (HeldPacket held : packets) {
+            held.bytes().release();
+            held.promise().trySuccess();
+        }
+    }
+    private void releaseReadyChunks() {
+        if (closed || chunkHold == null || chunkHold.isEmpty() || reconfiguring) return;
+        try {
+            List<HeldPacket> due = chunkHold.due(System.nanoTime(), position -> clientTerrain.containsKey(position) && serverTerrain.test(position));
+            if (due.isEmpty()) return;
+            sendHeld(due);
+            context.flush();
+        } catch (RuntimeException failure) { fail(failure); }
+    }
     /** Starts at the first chunk-batch boundary; gameplay ordering stays intact.
      * The client must advertise support during configuration, before join. */
     private boolean holdInitialTerrain(ByteBuf source, String type, ChannelPromise promise) {
@@ -596,7 +749,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             flushPending();
             writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
         }
-        hits++; cachedSent++; avoidedBytes += snapshot.length;
+        hits++; avoidedBytes += snapshot.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_reference", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
@@ -676,7 +829,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (implicitCache) remember(hash);
         inlineFramesSent++;
         enqueue("neb:chunk_v2", bytes, promise);
-        codecChunks++; freshSent++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
+        codecChunks++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_codec", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
@@ -692,6 +845,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         int distance = Math.max(2, listener.player.level().getWorld().getSendViewDistance());
         sendPayload("neb:baseline_hello", out -> {
             out.writeLong(baselineWorld.seed()); out.writeBoolean(true); out.writeVarInt(distance);
+            out.writeByte(net.solecraft.networkcompression.baseline.RandomPrecision.flags());
         });
     }
     private void remember(long hash) {
@@ -859,6 +1013,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             } else if (enabled && baselineOffered && type.equals("neb:baseline_ready")) {
                 byte[] bytes = new byte[data.readableBytes()]; data.readBytes(bytes);
                 baselineReport(net.solecraft.networkcompression.chunkcodec.BaselineReport.read(bytes));
+                releaseReadyChunks();
             } else if (enabled && lightState != null && type.equals("neb:light_request")) {
                 int x = data.readInt(), z = data.readInt(); requireEnd(data); resendForLight(x, z);
             } else if (enabled && type.equals("neb:chunk_request")) {
@@ -1062,6 +1217,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 + (plainCodedChunks > 0 ? " (avg " + plainCodedBytes / plainCodedChunks + " B)" : "")
                 + ", " + differingSections + " sections differed on the client"
                 + ", " + rebuildFailures + " could not be rebuilt and were sent again"
+                + (chunkHold != null ? ", " + chunkHold.released + " waited for it and " + chunkHold.timedOut + " stopped waiting" : "")
                 + ", client held " + heldRegions.size() + " regions at the end");
         }
         closed = true; enabled = false;
@@ -1071,6 +1227,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             held.bytes().release(); held.promise().tryFailure(new ClosedChannelException());
         }
         initialTerrainBytes = 0;
+        if (holdTask != null) holdTask.cancel(false);
+        if (paceTask != null) paceTask.cancel(false);
+        if (pacer != null) pacer.clear();
+        if (chunkHold != null) for (HeldPacket held : chunkHold.takeAll()) {
+            held.bytes().release(); held.promise().tryFailure(new ClosedChannelException());
+        }
         if (flushTask != null) flushTask.cancel(false);
         if (logTask != null) logTask.cancel(false);
         pending.forEach(frame -> frame.promise().tryFailure(new ClosedChannelException())); pending.clear(); references.clear(); suppressed.clear(); bloom = null; announced.clear();

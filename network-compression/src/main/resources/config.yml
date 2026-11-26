@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 5
+config-version: 6
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -32,9 +32,13 @@ transport:
   # Costs server CPU and memory (about half a processor core and 1 GB for one exploring player);
   # needs chunk-codec. Set false to disable.
   baseline: true
-  # After a join or a long teleport, send only the nearby terrain at once and the rest as the client's
-  # own terrain gets ready (at most 45 s), where it costs about a tenth. Needs baseline.
+  # Let a new chunk wait a little while the terrain it can be compared with is still being generated (right
+  # after a join or a long teleport), where it then costs about a tenth. Only chunks the client does not
+  # already store, never the 3x3 around the player, at most 30 s each. Needs baseline.
   near-terrain-first: true
+  # Send the movement of entities more than 24 blocks away 2.5 times a second instead of up to 20; they move
+  # less smoothly at that distance. Used with clients that support inline-frames.
+  pace-far-entities: true
   # Let capable clients write their movement packets compactly: positions rounded to less than a
   # millionth of a block, rotations to 1/64 degree. Needs field-codec.
   compact-movement: true
