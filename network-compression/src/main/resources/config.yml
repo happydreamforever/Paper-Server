@@ -31,6 +31,11 @@ transport:
   # Reveals the world seed to those clients, so it switches itself off when anti-xray is enabled.
   # Costs some server CPU and disk; needs chunk-codec. Set false to disable.
   baseline: true
+  # Most chunks per second sent to each player; 0 leaves Paper's own limit (75). Lower values keep joining,
+  # teleporting and exploring within a small bandwidth budget, but terrain appears later: walking needs
+  # about 4 chunks per second at view distance 6. Applies to every player, with or without the client mod.
+  # Paper does not go below 1.
+  terrain-chunks-per-second: 0
 
 # Live traffic on the server console (meant for production).
 console:

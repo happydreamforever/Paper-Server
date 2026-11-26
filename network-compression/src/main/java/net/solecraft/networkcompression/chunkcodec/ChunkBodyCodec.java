@@ -20,8 +20,13 @@ import java.util.Map;
  */
 public final class ChunkBodyCodec {
     public static final int FORMAT = 4;
-    /** Stream marker for chunks coded against a baseline (the phone's own world generation). */
-    public static final int BASELINE_FORMAT = 5;
+    /** Stream marker for chunks coded as differences from a baseline chunk body (the client's own world generation). */
+    public static final int BASELINE_FORMAT = 6;
+    /**
+     * Which parts of the baseline body a format-6 stream relies on: bit {@code i} for the blocks and biomes
+     * of section {@code i}, and {@link #USE_LIGHT} for everything after the sections.
+     */
+    public static final long USE_LIGHT = 1L << 63, USE_ALL_SECTIONS = ~USE_LIGHT;
     static final int CELLS = 4096;
     private static final long SCALE = 1L << 30;
     private static final int[] OTHER_FREQ = {49152, 8192, 4096, 2048, 1024, 512, 256, 256};
@@ -59,6 +64,15 @@ public final class ChunkBodyCodec {
             }
             throw new IllegalArgumentException("varint too long");
         }
+        long varlong() {
+            long v = 0;
+            for (int shift = 0; shift < 70; shift += 7) {
+                int x = u8();
+                v |= (long) (x & 0x7F) << shift;
+                if (x < 0x80) return v;
+            }
+            throw new IllegalArgumentException("varlong");
+        }
         int skip(int n) {
             if (n < 0 || n > end - p) throw new IllegalArgumentException("truncated");
             int from = p; p += n; return from;
@@ -78,6 +92,7 @@ public final class ChunkBodyCodec {
         int len;
         void u8(int v) { if (len == buf.length) buf = Arrays.copyOf(buf, len * 2); buf[len++] = (byte) v; }
         void varint(int v) { while ((v & ~0x7F) != 0) { u8((v & 0x7F) | 0x80); v >>>= 7; } u8(v); }
+        void varlong(long v) { while ((v & ~0x7FL) != 0) { u8((int) (v & 0x7F) | 0x80); v >>>= 7; } u8((int) v); }
         void bytes(byte[] src, int off, int n) {
             if (len + n > buf.length) buf = Arrays.copyOf(buf, Math.max(buf.length * 2, len + n));
             System.arraycopy(src, off, buf, len, n); len += n;
@@ -278,6 +293,80 @@ public final class ChunkBodyCodec {
         return MODE_MODELLED;
     }
 
+    /**
+     * The same chunk written one fixed way: heightmaps by type, block and biome palettes in order of first
+     * appearance, the block count recomputed. Two generators that produce the same blocks (a Paper server and
+     * a Fabric client) serialize them differently; in this form their bytes match. Parts this method does not
+     * understand are kept as they are.
+     */
+    public byte[] canonical(byte[] body) {
+        Parsed parsed = parse(body);
+        Out out = new Out();
+        Integer[] order = new Integer[parsed.hmCount];
+        for (int i = 0; i < order.length; i++) order[i] = i;
+        Arrays.sort(order, (a, b) -> Integer.compare(parsed.hmTypes[a], parsed.hmTypes[b]));
+        out.varint(parsed.hmCount);
+        for (int i : order) {
+            out.varint(parsed.hmTypes[i]);
+            out.varint(parsed.hmData[i].length);
+            for (long v : parsed.hmData[i]) out.int64(v);
+        }
+        Out sections = new Out();
+        for (Sec s : parsed.sections) {
+            int[] palette = s.cells == null ? null : firstAppearance(s.cells);
+            int mark = sections.len;
+            if (palette == null || !writeWithPalette(sections, s.cells, palette)) {
+                sections.len = mark;
+                sections.bytes(body, s.start, s.blockEnd - s.start);
+            }
+            writeBiomes(sections, body, s);
+        }
+        out.varint(sections.len);
+        out.bytes(sections.buf, 0, sections.len);
+        out.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
+        return out.toArray();
+    }
+
+    /** Re-packs a biome container with its palette in order of first appearance. */
+    private static void writeBiomes(Out out, byte[] body, Sec s) {
+        Reader r = new Reader(body, s.biomeStart, s.biomeEnd);
+        Container c = container(r, 64, 3);
+        if (c.bits > 3) { out.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart); return; }
+        int[] values = new int[64];
+        if (c.bits == 0) Arrays.fill(values, c.palette[0]);
+        else {
+            int per = 64 / c.bits, i = 0;
+            for (int at = c.dataStart; i < 64; at += 8) {
+                long word = r.int64(at);
+                for (int j = 0; j < per && i < 64; j++, i++) {
+                    int v = (int) ((word >>> (j * c.bits)) & ((1 << c.bits) - 1));
+                    if (v >= c.palette.length) { out.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart); return; }
+                    values[i] = c.palette[v];
+                }
+            }
+        }
+        int[] palette = new int[64], index = new int[64];
+        int size = 0;
+        for (int i = 0; i < 64; i++) {
+            int k = 0;
+            while (k < size && palette[k] != values[i]) k++;
+            if (k == size) palette[size++] = values[i];
+            index[i] = k;
+        }
+        if (size > 8) { out.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart); return; }
+        int bits = 32 - Integer.numberOfLeadingZeros(size - 1);
+        out.u8(bits);
+        if (bits == 0) { out.varint(palette[0]); return; }
+        out.varint(size);
+        for (int k = 0; k < size; k++) out.varint(palette[k]);
+        int per = 64 / bits;
+        for (int word = 0; word < (64 + per - 1) / per; word++) {
+            long v = 0;
+            for (int j = 0; j < per && word * per + j < 64; j++) v |= (long) index[word * per + j] << (j * bits);
+            out.int64(v);
+        }
+    }
+
     // ---- shared model pieces ----------------------------------------------------------------
 
     static int yClass(int worldY, int minY) {
@@ -334,7 +423,51 @@ public final class ChunkBodyCodec {
         int[] below;                // top layer of the previous section; null before the first
         // baseline hit/miss statistics, by whether the previous cell missed: misses seen, cells seen
         final int[] baseMiss = {1, 1}, baseSeen = {2000, 4};
+        final Bit[] sectionSame = bits(2), lightSame = bits(4), lightMiss = bits(4), flags = bits(8);
         final Map<Long, Adaptive> adaptive = new HashMap<>();
+    }
+
+    private static Bit[] bits(int n) { Bit[] b = new Bit[n]; for (int i = 0; i < n; i++) b[i] = new Bit(); return b; }
+
+    /** An adaptive binary probability. */
+    static final class Bit {
+        private int one = 32768, rate = 1;
+        void write(RangeEncoder coder, boolean value) {
+            if (value) coder.encode(65536 - one, one, 65536); else coder.encode(0, 65536 - one, 65536);
+            update(value);
+        }
+        boolean read(RangeDecoder coder) {
+            boolean value = coder.target(65536) >= 65536 - one;
+            if (value) coder.update(65536 - one, one); else coder.update(0, 65536 - one);
+            update(value);
+            return value;
+        }
+        /** Adapts quickly at first, then settles; probabilities stay within [1/2048, 2047/2048]. */
+        private void update(boolean value) {
+            one += ((value ? 65536 : 0) - one) >> rate;
+            one = Math.max(32, Math.min(65504, one));
+            if (rate < 6) rate++;
+        }
+    }
+
+    // Indexes into State.flags.
+    private static final int F_BIOMES = 0, F_PALETTE = 1, F_ENTITIES = 2, F_MASKS = 3;
+
+    /** The parts of a baseline chunk body that a stream may refer to. */
+    static final class Base {
+        final byte[] body;
+        final Parsed parsed;
+        final LightModel.Tail tail;
+        Base(byte[] body) { this.body = body; this.parsed = parse(body); this.tail = LightModel.parse(body, parsed.tailStart, parsed.end); }
+        Sec section(int index) { return index < parsed.sections.size() ? parsed.sections.get(index) : null; }
+        /** Offset of the light array for one kind and mask bit, or -1. */
+        int light(int kind, int bit) {
+            if (tail == null) return -1;
+            long mask = kind == 0 ? tail.skyMask : tail.blockMask;
+            if ((mask >>> bit & 1) == 0) return -1;
+            int index = Long.bitCount(mask & ((1L << bit) - 1)) + (kind == 0 ? 0 : Long.bitCount(tail.skyMask));
+            return tail.arrayStart[index];
+        }
     }
 
     /** What this chunk has shown so far in one context; blended into the shared prior while coding. */
@@ -494,22 +627,25 @@ public final class ChunkBodyCodec {
     // ---- encoding ---------------------------------------------------------------------------
 
     /** Encodes {@code body}, or returns null when it is not a chunk body this codec understands. */
-    public byte[] encode(byte[] body, int minY) { return encode(body, minY, null); }
+    public byte[] encode(byte[] body, int minY) { return encode(body, minY, null, 0L); }
 
-    /** As {@link #encode(byte[], int)}, predicting block states from {@code baseline} (per section, null entries allowed). */
-    public byte[] encode(byte[] body, int minY, int[][] baseline) {
+    /**
+     * As {@link #encode(byte[], int)}, coding differences from {@code baseline} (a chunk body in the same
+     * layout); {@code use} says which of its parts the decoder is known to hold identically.
+     */
+    public byte[] encode(byte[] body, int minY, byte[] baseline, long use) {
         try {
-            return encodeChecked(body, minY, baseline);
+            return encodeChecked(body, minY, baseline == null || use == 0 ? null : new Base(baseline), use);
         } catch (IllegalArgumentException | IndexOutOfBoundsException unsupported) {
             return null;
         }
     }
 
     /** Encodes, decodes the result again and returns it only when the round trip reproduces {@code body}. */
-    public byte[] encodeVerified(byte[] body, int minY) { return encodeVerified(body, minY, null); }
+    public byte[] encodeVerified(byte[] body, int minY) { return encodeVerified(body, minY, null, 0L); }
 
-    public byte[] encodeVerified(byte[] body, int minY, int[][] baseline) {
-        byte[] encoded = encode(body, minY, baseline);
+    public byte[] encodeVerified(byte[] body, int minY, byte[] baseline, long use) {
+        byte[] encoded = encode(body, minY, baseline, use);
         if (encoded == null) return null;
         try {
             return Arrays.equals(decode(encoded, minY, baseline), body) ? encoded : null;
@@ -518,11 +654,21 @@ public final class ChunkBodyCodec {
         }
     }
 
-    private byte[] encodeChecked(byte[] body, int minY, int[][] baseline) {
+    private static boolean same(byte[] a, int aFrom, int aTo, byte[] b, int bFrom, int bTo) {
+        return Arrays.equals(a, aFrom, aTo, b, bFrom, bTo);
+    }
+
+    private byte[] encodeChecked(byte[] body, int minY, Base base, long use) {
         Parsed parsed = parse(body);
         Out raw = new Out();
         RangeEncoder coder = new RangeEncoder();
-        raw.u8(baseline != null ? BASELINE_FORMAT : FORMAT);
+        State state = new State();
+        raw.u8(base != null ? BASELINE_FORMAT : FORMAT);
+        if (base != null) {
+            raw.u8((use & USE_LIGHT) != 0 ? 1 : 0);
+            // Sections the decoder must not use: usually none, so this is one byte.
+            raw.varlong(~use & ((1L << Math.min(parsed.sections.size(), 62)) - 1));
+        }
         boolean recomputed = heightmapsFollow(parsed, minY);
         raw.u8(recomputed ? 1 : 0);
         if (recomputed) {
@@ -530,9 +676,19 @@ public final class ChunkBodyCodec {
             for (int type : parsed.hmTypes) raw.varint(type);
         } else raw.bytes(body, parsed.hmStart, parsed.hmEnd - parsed.hmStart);
         raw.varint(parsed.sections.size());
-        State state = new State();
+        int previousSame = 1;
         for (int index = 0; index < parsed.sections.size(); index++) {
             Sec s = parsed.sections.get(index);
+            Sec known = trusted(base, use, index);
+            if (known != null && known.cells != null) {
+                boolean identical = same(body, s.start, s.end, base.body, known.start, known.end);
+                state.sectionSame[previousSame].write(coder, identical);
+                previousSame = identical ? 1 : 0;
+                if (identical) {
+                    advance(state, classify(body, s), s.cells);
+                    continue;
+                }
+            }
             int mode = classify(body, s);
             int[] row = prior.modeFreq[state.prevMode];
             int cumulative = 0;
@@ -540,17 +696,24 @@ public final class ChunkBodyCodec {
             coder.encode(cumulative, row[mode], 65536);
             if (mode == MODE_UNIFORM) {
                 encodeUniform(coder, s.block.palette[0], state.prevTopId);
-                raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
+                encodeBiomes(coder, raw, state, body, s, base, known);
             } else if (mode == MODE_MODELLED) {
-                int[] base = baselineFor(baseline, index);
-                encodePresence(coder, sortedDistinct(s.cells), base != null ? sortedDistinct(base) : state.prevSet);
-                encodeCells(coder, s.cells, state, index, minY, base);
-                int[] natural = firstAppearance(s.cells);
-                boolean ordered = natural != null && Arrays.equals(natural, s.block.palette);
-                encodeOrderedFlag(coder, ordered, state.prevOrdered);
-                if (!ordered) encodePaletteLayout(coder, s.cells, s.block.palette);
-                state.prevOrdered = ordered ? 1 : 0;
-                raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
+                int[] cells = known != null ? known.cells : null;
+                encodePresence(coder, sortedDistinct(s.cells), cells != null ? sortedDistinct(cells) : state.prevSet);
+                encodeCells(coder, s.cells, state, index, minY, cells);
+                boolean basePalette = false;
+                if (cells != null && known.block.palette != null) {
+                    basePalette = Arrays.equals(known.block.palette, s.block.palette);
+                    state.flags[F_PALETTE].write(coder, basePalette);
+                }
+                if (!basePalette) {
+                    int[] natural = firstAppearance(s.cells);
+                    boolean ordered = natural != null && Arrays.equals(natural, s.block.palette);
+                    encodeOrderedFlag(coder, ordered, state.prevOrdered);
+                    if (!ordered) encodePaletteLayout(coder, s.cells, s.block.palette);
+                    state.prevOrdered = ordered ? 1 : 0;
+                }
+                encodeBiomes(coder, raw, state, body, s, base, known);
             } else {
                 raw.varint(s.end - s.start);
                 raw.bytes(body, s.start, s.end - s.start);
@@ -564,13 +727,28 @@ public final class ChunkBodyCodec {
             raw.bytes(body, parsed.tailStart, parsed.end - parsed.tailStart);
         } else {
             raw.u8(1);
-            raw.varint(tail.beEnd - tail.beStart);
-            raw.bytes(body, tail.beStart, tail.beEnd - tail.beStart);
-            raw.varint(tail.masksEnd - tail.beEnd);
-            raw.bytes(body, tail.beEnd, tail.masksEnd - tail.beEnd);
+            // Everything after the sections belongs to the same half of the fingerprint.
+            Base lit = base != null && (use & USE_LIGHT) != 0 && base.tail != null ? base : null;
+            boolean sameEntities = false, sameMasks = false;
+            if (lit != null) {
+                sameEntities = same(body, tail.beStart, tail.beEnd, lit.body, lit.tail.beStart, lit.tail.beEnd);
+                state.flags[F_ENTITIES].write(coder, sameEntities);
+            }
+            if (!sameEntities) {
+                raw.varint(tail.beEnd - tail.beStart);
+                raw.bytes(body, tail.beStart, tail.beEnd - tail.beStart);
+            }
+            if (lit != null) {
+                sameMasks = same(body, tail.beEnd, tail.masksEnd, lit.body, lit.tail.beEnd, lit.tail.masksEnd);
+                state.flags[F_MASKS].write(coder, sameMasks);
+            }
+            if (!sameMasks) {
+                raw.varint(tail.masksEnd - tail.beEnd);
+                raw.bytes(body, tail.beEnd, tail.masksEnd - tail.beEnd);
+            }
             List<int[]> cellsBySection = new ArrayList<>();
             for (Sec s : parsed.sections) cellsBySection.add(s.cells);
-            encodeLight(coder, body, tail, cellsBySection);
+            encodeLight(coder, body, tail, cellsBySection, lit, state);
         }
         byte[] rangeBytes = coder.finish();
         Out out = new Out();
@@ -578,6 +756,30 @@ public final class ChunkBodyCodec {
         out.bytes(raw.buf, 0, raw.len);
         out.bytes(rangeBytes, 0, rangeBytes.length);
         return out.toArray();
+    }
+
+    /** The baseline section the decoder is known to hold identically, or null. */
+    private static Sec trusted(Base base, long use, int index) {
+        return base != null && (use & (1L << index)) != 0 && index < 63 ? base.section(index) : null;
+    }
+
+    private static void encodeBiomes(RangeEncoder coder, Out raw, State state, byte[] body, Sec s, Base blocks, Sec known) {
+        if (known != null) {
+            boolean identical = same(body, s.biomeStart, s.biomeEnd, blocks.body, known.biomeStart, known.biomeEnd);
+            state.flags[F_BIOMES].write(coder, identical);
+            if (identical) return;
+        }
+        raw.bytes(body, s.biomeStart, s.biomeEnd - s.biomeStart);
+    }
+
+    private static void decodeBiomes(RangeDecoder coder, Reader raw, State state, Out sections, Base blocks, Sec known) {
+        if (known != null && state.flags[F_BIOMES].read(coder)) {
+            sections.bytes(blocks.body, known.biomeStart, known.biomeEnd - known.biomeStart);
+            return;
+        }
+        int from = raw.p;
+        skipBiomes(raw);
+        sections.bytes(raw.b, from, raw.p - from);
     }
 
     private void encodeUniform(RangeEncoder coder, int id, int prevTopId) {
@@ -657,12 +859,6 @@ public final class ChunkBodyCodec {
     }
 
     private static int clamp(int p) { return Math.max(16, Math.min(65520, p)); }
-
-    private static int[] baselineFor(int[][] baseline, int index) {
-        if (baseline == null || index >= baseline.length) return null;
-        int[] b = baseline[index];
-        return b != null && b.length == CELLS ? b : null;
-    }
 
     private static int missProbability(State state, int ctx) {
         return clamp((int) ((long) state.baseMiss[ctx] * 65536 / state.baseSeen[ctx]));
@@ -787,14 +983,31 @@ public final class ChunkBodyCodec {
 
     public byte[] decode(byte[] encoded, int minY) { return decode(encoded, minY, null); }
 
-    public byte[] decode(byte[] encoded, int minY, int[][] baseline) {
+    /** Whether the stream needs a baseline body to be decoded. */
+    public static boolean usesBaseline(byte[] encoded) {
+        Reader head = new Reader(encoded, 0, encoded.length);
+        head.varint();
+        return head.u8() == BASELINE_FORMAT;
+    }
+
+    public byte[] decode(byte[] encoded, int minY, byte[] baseline) {
         Reader head = new Reader(encoded, 0, encoded.length);
         int rawLength = head.varint();
         int rawStart = head.p;
         if (rawLength < 0 || rawLength > encoded.length - rawStart) throw new IllegalArgumentException("raw length");
         Reader raw = new Reader(encoded, rawStart, rawStart + rawLength);
         RangeDecoder coder = new RangeDecoder(encoded, rawStart + rawLength, encoded.length);
-        if (raw.u8() != (baseline != null ? BASELINE_FORMAT : FORMAT)) throw new IllegalArgumentException("format");
+        State state = new State();
+        int format = raw.u8();
+        Base base = null;
+        long use = 0;
+        if (format == BASELINE_FORMAT) {
+            if (baseline == null) throw new IllegalArgumentException("baseline needed");
+            boolean light = raw.u8() != 0;
+            use = ~raw.varlong() & USE_ALL_SECTIONS;
+            if (light) use |= USE_LIGHT;
+            base = new Base(baseline);
+        } else if (format != FORMAT) throw new IllegalArgumentException("format");
         boolean recomputed = raw.u8() == 1;
         int hmCount = 0;
         int[] hmTypes = null;
@@ -815,8 +1028,19 @@ public final class ChunkBodyCodec {
         if (count < 0 || count > MAX_SECTIONS) throw new IllegalArgumentException("sections");
         Out sections = new Out();
         List<int[]> decodedCells = new ArrayList<>();
-        State state = new State();
+        int previousSame = 1;
         for (int index = 0; index < count; index++) {
+            Sec known = trusted(base, use, index);
+            if (known != null && known.cells != null) {
+                boolean identical = state.sectionSame[previousSame].read(coder);
+                previousSame = identical ? 1 : 0;
+                if (identical) {
+                    sections.bytes(base.body, known.start, known.end - known.start);
+                    advance(state, classify(base.body, known), known.cells);
+                    decodedCells.add(known.cells);
+                    continue;
+                }
+            }
             int[] row = prior.modeFreq[state.prevMode];
             int target = coder.target(65536), mode = 0, cumulative = 0;
             while (mode < 2 && cumulative + row[mode] <= target) cumulative += row[mode++];
@@ -826,23 +1050,24 @@ public final class ChunkBodyCodec {
                 int id = decodeUniform(coder, state.prevTopId);
                 sections.int16(info.isAir(id) ? 0 : CELLS);
                 sections.u8(0); sections.varint(id);
-                int from = raw.p;
-                skipBiomes(raw);
-                sections.bytes(encoded, from, raw.p - from);
+                decodeBiomes(coder, raw, state, sections, base, known);
                 cells = new int[CELLS];
                 Arrays.fill(cells, id);
             } else if (mode == MODE_MODELLED) {
-                int[] base = baselineFor(baseline, index);
-                int[] set = decodePresence(coder, base != null ? sortedDistinct(base) : state.prevSet);
+                int[] guess = known != null ? known.cells : null;
+                int[] set = decodePresence(coder, guess != null ? sortedDistinct(guess) : state.prevSet);
                 if (set.length == 0) throw new IllegalArgumentException("empty palette");
-                cells = decodeCells(coder, set, state, index, minY, base);
-                boolean ordered = decodeOrderedFlag(coder, state.prevOrdered);
-                int[] palette = ordered ? firstAppearance(cells) : decodePaletteLayout(coder, cells);
-                state.prevOrdered = ordered ? 1 : 0;
+                cells = decodeCells(coder, set, state, index, minY, guess);
+                int[] palette;
+                if (guess != null && known.block.palette != null && state.flags[F_PALETTE].read(coder)) {
+                    palette = known.block.palette;
+                } else {
+                    boolean ordered = decodeOrderedFlag(coder, state.prevOrdered);
+                    palette = ordered ? firstAppearance(cells) : decodePaletteLayout(coder, cells);
+                    state.prevOrdered = ordered ? 1 : 0;
+                }
                 if (palette == null || !writeWithPalette(sections, cells, palette)) throw new IllegalArgumentException("not canonical");
-                int from = raw.p;
-                skipBiomes(raw);
-                sections.bytes(encoded, from, raw.p - from);
+                decodeBiomes(coder, raw, state, sections, base, known);
             } else if (mode == MODE_RAW) {
                 int length = raw.varint();
                 int from = raw.skip(length);
@@ -860,12 +1085,23 @@ public final class ChunkBodyCodec {
             int tailFrom = raw.skip(tailLength);
             tailOut.bytes(encoded, tailFrom, tailLength);
         } else if (lightMode == 1) {
-            int beLength = raw.varint();
-            tailOut.bytes(encoded, raw.skip(beLength), beLength);
-            int masksLength = raw.varint();
-            int masksFrom = raw.skip(masksLength);
-            tailOut.bytes(encoded, masksFrom, masksLength);
-            decodeLight(coder, encoded, masksFrom, masksLength, decodedCells, tailOut);
+            Base lit = base != null && (use & USE_LIGHT) != 0 && base.tail != null ? base : null;
+            if (lit != null && state.flags[F_ENTITIES].read(coder)) {
+                tailOut.bytes(lit.body, lit.tail.beStart, lit.tail.beEnd - lit.tail.beStart);
+            } else {
+                int beLength = raw.varint();
+                tailOut.bytes(encoded, raw.skip(beLength), beLength);
+            }
+            byte[] masks = encoded;
+            int masksFrom, masksLength;
+            if (lit != null && state.flags[F_MASKS].read(coder)) {
+                masks = lit.body; masksFrom = lit.tail.beEnd; masksLength = lit.tail.masksEnd - lit.tail.beEnd;
+            } else {
+                masksLength = raw.varint();
+                masksFrom = raw.skip(masksLength);
+            }
+            tailOut.bytes(masks, masksFrom, masksLength);
+            decodeLight(coder, masks, masksFrom, masksLength, decodedCells, tailOut, lit, state);
         } else throw new IllegalArgumentException("light mode");
         if (raw.p != raw.end) throw new IllegalArgumentException("trailing data");
         Out body = new Out();
@@ -894,22 +1130,33 @@ public final class ChunkBodyCodec {
         return cache.computeIfAbsent(index, k -> LightModel.airMap(cells, info));
     }
 
-    private void encodeLight(RangeEncoder coder, byte[] body, LightModel.Tail tail, List<int[]> cellsBySection) {
+    private void encodeLight(RangeEncoder coder, byte[] body, LightModel.Tail tail, List<int[]> cellsBySection, Base lit, State state) {
         Map<Integer, int[]> cache = new HashMap<>();
         int array = 0;
         for (int kind = 0; kind < LightModel.KINDS; kind++) {
             long mask = kind == 0 ? tail.skyMask : tail.blockMask;
+            int previousSame = 1;
             for (int bit = 0; bit < 64; bit++) {
                 if ((mask >>> bit & 1) == 0) continue;
-                int[] n = LightModel.unpack(body, tail.arrayStart[array++]);
-                LightModel.encode(prior, coder, kind, n, lightAir(cellsBySection, bit, cache));
+                int at = tail.arrayStart[array++];
+                int known = lit == null ? -1 : lit.light(kind, bit);
+                if (known >= 0) {
+                    boolean identical = same(body, at, at + LightModel.ARRAY_BYTES, lit.body, known, known + LightModel.ARRAY_BYTES);
+                    state.lightSame[kind * 2 + previousSame].write(coder, identical);
+                    previousSame = identical ? 1 : 0;
+                    if (identical) continue;
+                }
+                int[] n = LightModel.unpack(body, at);
+                int[] air = lightAir(cellsBySection, bit, cache);
+                if (known >= 0) LightModel.encodeAgainst(prior, coder, kind, n, air, LightModel.unpack(lit.body, known), state.lightMiss);
+                else LightModel.encode(prior, coder, kind, n, air);
             }
         }
     }
 
-    private void decodeLight(RangeDecoder coder, byte[] encoded, int masksFrom, int masksLength,
-                             List<int[]> cellsBySection, Out out) {
-        Reader r = new Reader(encoded, masksFrom, masksFrom + masksLength);
+    private void decodeLight(RangeDecoder coder, byte[] source, int masksFrom, int masksLength,
+                             List<int[]> cellsBySection, Out out, Base lit, State state) {
+        Reader r = new Reader(source, masksFrom, masksFrom + masksLength);
         long[] masks = new long[4];
         for (int m = 0; m < 4; m++) {
             int longs = r.varint();
@@ -921,10 +1168,19 @@ public final class ChunkBodyCodec {
         for (int kind = 0; kind < LightModel.KINDS; kind++) {
             long mask = masks[kind];
             out.varint(Long.bitCount(mask));
+            int previousSame = 1;
             for (int bit = 0; bit < 64; bit++) {
                 if ((mask >>> bit & 1) == 0) continue;
-                int[] n = LightModel.decode(prior, coder, kind, lightAir(cellsBySection, bit, cache));
                 out.varint(LightModel.ARRAY_BYTES);
+                int known = lit == null ? -1 : lit.light(kind, bit);
+                if (known >= 0) {
+                    boolean identical = state.lightSame[kind * 2 + previousSame].read(coder);
+                    previousSame = identical ? 1 : 0;
+                    if (identical) { out.bytes(lit.body, known, LightModel.ARRAY_BYTES); continue; }
+                }
+                int[] air = lightAir(cellsBySection, bit, cache);
+                int[] n = known >= 0 ? LightModel.decodeAgainst(prior, coder, kind, air, LightModel.unpack(lit.body, known), state.lightMiss)
+                    : LightModel.decode(prior, coder, kind, air);
                 LightModel.pack(n, out);
             }
         }

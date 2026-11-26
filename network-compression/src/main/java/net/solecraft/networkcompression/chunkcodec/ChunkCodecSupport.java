@@ -82,14 +82,50 @@ public final class ChunkCodecSupport {
     }
 
     /** Bump when generation order or region layout changes; both ends hash it into the capability. */
-    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-ring1/v3";
+    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-canonical-sections/v7";
 
-    /** Encodes against {@code baseline} (per-section block-state ids), verified; null when it cannot be coded. */
-    public byte[] encodeWithBaseline(byte[] body, int minY, int[][] baseline) {
-        return codec.encodeVerified(body, minY, baseline);
+    /** Encodes against the parts of {@code baseline} named by {@code use}, verified; null when it cannot be coded. */
+    public byte[] encodeWithBaseline(byte[] body, int minY, byte[] baseline, long use) {
+        return codec.encodeVerified(body, minY, baseline, use);
     }
 
-    public byte[] decode(byte[] encoded, int minY, int[][] baseline) { return codec.decode(encoded, minY, baseline); }
+    public byte[] decode(byte[] encoded, int minY, byte[] baseline) { return codec.decode(encoded, minY, baseline); }
+
+    /** The chunk body written in the one form both ends use; see {@link ChunkBodyCodec#canonical}. */
+    public byte[] canonical(byte[] body) { return codec.canonical(body); }
+
+    /** Bytes of a chunk fingerprint: two over everything after the sections, then one per section. */
+    public static final int FINGERPRINT_BYTES = 2 + 24;
+
+    /**
+     * What both ends compare before relying on a baseline chunk. Light rarely differs and is checked as a
+     * whole; blocks and biomes are checked per section, so one different section does not lose the others.
+     */
+    public static byte[] fingerprint(byte[] baseline) {
+        ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(baseline);
+        byte[] out = new byte[FINGERPRINT_BYTES];
+        int tail = fold(baseline, parsed.tailStart, parsed.end);
+        out[0] = (byte) (tail >>> 8);
+        out[1] = (byte) tail;
+        for (int i = 0; i < parsed.sections.size() && i + 2 < out.length; i++) {
+            int hash = fold(baseline, parsed.sections.get(i).start, parsed.sections.get(i).end);
+            out[i + 2] = (byte) (hash ^ (hash >>> 8));
+        }
+        return out;
+    }
+
+    /** Which parts of a baseline chunk may be relied on, given both ends' fingerprints. */
+    public static long trusted(byte[] ours, byte[] theirs, int theirsFrom) {
+        long use = ours[0] == theirs[theirsFrom] && ours[1] == theirs[theirsFrom + 1] ? ChunkBodyCodec.USE_LIGHT : 0;
+        for (int i = 2; i < FINGERPRINT_BYTES; i++) if (ours[i] == theirs[theirsFrom + i]) use |= 1L << (i - 2);
+        return use;
+    }
+
+    private static int fold(byte[] bytes, int from, int to) {
+        int hash = 0x811c9dc5;
+        for (int i = from; i < to; i++) hash = (hash ^ (bytes[i] & 0xff)) * 0x01000193;
+        return (hash ^ (hash >>> 16)) & 0xffff;
+    }
 
     /** Inverse of {@link #encode}; used by tests and diagnostics. */
     public byte[] decode(byte[] encoded, int minY) { return codec.decode(encoded, minY); }

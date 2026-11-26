@@ -57,23 +57,34 @@ class ChunkBodyCodecTest {
         return n;
     }
 
-    /** Both repositories build the same baseline from a fixture, so the client can decode the server's golden file. */
-    static int[][] goldenBaseline(byte[] body) {
+    /**
+     * Both repositories derive the same baseline body from a fixture: every other section has some of its
+     * blocks moved and every third light array some nibbles changed.
+     */
+    static byte[] goldenBaseline(byte[] body) {
         Random random = new Random(11);
+        byte[] out = body.clone();
         ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
-        int[][] baseline = new int[parsed.sections.size()][];
-        for (int i = 0; i < baseline.length; i++) {
-            int[] cells = parsed.sections.get(i).cells;
-            if (cells == null || i % 7 == 3) continue;
-            baseline[i] = cells.clone();
-            int[] set = ChunkBodyCodec.sortedDistinct(cells);
-            for (int k = 0; k < 40 && set.length > 1; k++) baseline[i][random.nextInt(4096)] = set[random.nextInt(set.length)];
+        for (int i = 0; i < parsed.sections.size(); i += 2) {
+            var section = parsed.sections.get(i);
+            if (section.cells == null || section.block.bits == 0) continue;
+            int per = 64 / section.block.bits, longs = (4096 + per - 1) / per;
+            for (int k = 0; k < 3; k++) {
+                int from = random.nextInt(longs - 1), to = random.nextInt(longs - 1);
+                System.arraycopy(body, section.block.dataStart + from * 8, out, section.block.dataStart + to * 8, 8);
+            }
         }
-        return baseline;
+        var tail = LightModel.parse(body, parsed.tailStart, parsed.end);
+        for (int a = 0; a < tail.arrayStart.length; a += 3) {
+            for (int k = 0; k < 5; k++) out[tail.arrayStart[a] + random.nextInt(2048)] ^= 0x11;
+        }
+        return out;
     }
 
+    private static final long BOTH = ChunkBodyCodec.USE_ALL_SECTIONS | ChunkBodyCodec.USE_LIGHT;
+
     @Test void baselineGoldenIsStable() throws Exception {
-        byte[] encoded = codec.encodeVerified(fixtures.get(0), MIN_Y, goldenBaseline(fixtures.get(0)));
+        byte[] encoded = codec.encodeVerified(fixtures.get(0), MIN_Y, goldenBaseline(fixtures.get(0)), BOTH);
         assertNotNull(encoded);
         String write = System.getProperty("neb.codec.writeGolden");
         if (write != null) { Files.write(Path.of(write, "chunk-0.benc"), encoded); return; }
@@ -83,28 +94,47 @@ class ChunkBodyCodecTest {
         }
     }
 
+    @Test void anIdenticalBaselineCostsAFewBytesAndEveryPartCanBeUsedAlone() {
+        for (byte[] body : fixtures) {
+            byte[] encoded = codec.encodeVerified(body, MIN_Y, body, BOTH);
+            assertNotNull(encoded);
+            assertArrayEquals(body, codec.decode(encoded, MIN_Y, body));
+            assertTrue(encoded.length < 24, "identical chunk took " + encoded.length + " bytes");
+            for (long use : new long[] {ChunkBodyCodec.USE_ALL_SECTIONS, ChunkBodyCodec.USE_LIGHT, 0b101010101L}) {
+                byte[] partial = codec.encodeVerified(body, MIN_Y, body, use);
+                assertNotNull(partial);
+                assertArrayEquals(body, codec.decode(partial, MIN_Y, body));
+            }
+        }
+    }
+
     @Test void baselinePredictionRoundTripsAndShrinks() {
-        Random random = new Random(11);
         long plain = 0, predicted = 0;
         for (byte[] body : fixtures) {
-            ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
-            int[][] baseline = new int[parsed.sections.size()][];
-            for (int i = 0; i < baseline.length; i++) {
-                int[] cells = parsed.sections.get(i).cells;
-                if (cells == null) continue;
-                baseline[i] = cells.clone();
-                if (i % 7 == 3) { baseline[i] = null; continue; } // a section the client does not have
-                int[] set = ChunkBodyCodec.sortedDistinct(cells);
-                for (int k = 0; k < 3 && set.length > 1; k++) baseline[i][random.nextInt(4096)] = set[random.nextInt(set.length)];
-            }
-            byte[] base = codec.encodeVerified(body, MIN_Y, baseline);
-            assertNotNull(base);
-            assertArrayEquals(body, codec.decode(base, MIN_Y, baseline));
-            assertThrows(RuntimeException.class, () -> codec.decode(base, MIN_Y)); // marker differs without a baseline
-            plain += codec.encodeVerified(body, MIN_Y).length; predicted += base.length;
+            byte[] baseline = goldenBaseline(body);
+            byte[] encoded = codec.encodeVerified(body, MIN_Y, baseline, BOTH);
+            assertNotNull(encoded);
+            assertArrayEquals(body, codec.decode(encoded, MIN_Y, baseline));
+            assertThrows(RuntimeException.class, () -> codec.decode(encoded, MIN_Y)); // cannot decode without a baseline
+            plain += codec.encodeVerified(body, MIN_Y).length; predicted += encoded.length;
         }
         System.out.println("baseline: " + plain + " -> " + predicted + " bytes over " + fixtures.size() + " chunks");
         assertTrue(predicted < plain * 0.6, "baseline coding " + predicted + " of " + plain);
+    }
+
+    @Test void canonicalFormKeepsTheBlocksAndHidesSerializationOrder() {
+        for (byte[] body : fixtures) {
+            byte[] canonical = codec.canonical(body);
+            assertArrayEquals(canonical, codec.canonical(canonical));
+            var before = ChunkBodyCodec.parse(body);
+            var after = ChunkBodyCodec.parse(canonical);
+            assertEquals(before.sections.size(), after.sections.size());
+            for (int i = 0; i < before.sections.size(); i++) assertArrayEquals(before.sections.get(i).cells, after.sections.get(i).cells);
+            assertArrayEquals(Arrays.copyOfRange(body, before.tailStart, before.end), Arrays.copyOfRange(canonical, after.tailStart, after.end));
+            byte[] encoded = codec.encodeVerified(canonical, MIN_Y, canonical, BOTH);
+            assertNotNull(encoded);
+            assertTrue(encoded.length < 24);
+        }
     }
 
     @Test void lightIsCodedNotCarriedVerbatim() {

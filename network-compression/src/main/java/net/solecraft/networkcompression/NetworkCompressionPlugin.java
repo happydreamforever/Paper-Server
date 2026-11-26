@@ -90,6 +90,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             getLogger().info("ByteCounter is also installed; it supplies separate diagnostic measurements.");
         }
         if (transportEnabled && settings.chunkCodec() && getConfig().getBoolean("transport.baseline", true)) startBaseline();
+        limitTerrainRate(getConfig().getDouble("transport.terrain-chunks-per-second", 0));
         if (transportEnabled) getServer().getOnlinePlayers().forEach(this::attach);
         getLogger().info("NEB transport=" + transportEnabled + " (Zstd 1.5.7-6 bundled, protocols 1/2/3; vanilla clients use normal packets)"
             + "; batch=" + settings.batchWaitMillis() + "ms; inline-frames=" + (settings.inlineFrames() ? "on" : "off")
@@ -127,6 +128,26 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         notes.forEach(note -> getLogger().warning("  " + note));
     }
 
+    /** Paper's own per-player chunk send limit before this plugin changed it, or null when it was left alone. */
+    private Double previousChunkSendRate;
+
+    /**
+     * Caps how fast terrain is sent to each player, which bounds the traffic of joining, teleporting and
+     * exploring at the price of terrain appearing later. This is Paper's chunk send limit, so it applies to
+     * every player, with or without the client mod; Paper does not allow less than one chunk per second.
+     */
+    private void limitTerrainRate(double chunksPerSecond) {
+        if (chunksPerSecond <= 0) return;
+        try {
+            var loading = io.papermc.paper.configuration.GlobalConfiguration.get().chunkLoadingBasic;
+            previousChunkSendRate = loading.playerMaxChunkSendRate;
+            loading.playerMaxChunkSendRate = Math.max(1, chunksPerSecond);
+            getLogger().info("Terrain is limited to " + loading.playerMaxChunkSendRate + " chunks per second per player (all players).");
+        } catch (RuntimeException | LinkageError unavailable) {
+            getLogger().warning("Could not limit the chunk send rate: " + unavailable);
+        }
+    }
+
     /** Creates the baseline world on the first tick (worlds are not yet loaded during onEnable) and keeps regions near players generated. */
     private void startBaseline() {
         getServer().getScheduler().runTask(this, () -> {
@@ -150,7 +171,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                 for (Player player : getServer().getOnlinePlayers()) {
                     var connection = connections.get(player.getUniqueId());
                     if (connection == null || !connection.baselineOffered()) continue;
-                    if (player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL || player.getWorld().getName().equals("neb_baseline")) continue;
+                    if (player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL || net.solecraft.networkcompression.baseline.BaselineWorld.isBaselineWorld(player.getWorld())) continue;
                     players.add(new int[] {
                         net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4),
                         net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4)});
@@ -278,6 +299,10 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         connections.values().forEach(NebPaperConnection::close);
         connections.clear();
         net.solecraft.networkcompression.baseline.BaselineWorld.shutdown();
+        if (previousChunkSendRate != null) {
+            io.papermc.paper.configuration.GlobalConfiguration.get().chunkLoadingBasic.playerMaxChunkSendRate = previousChunkSendRate;
+            previousChunkSendRate = null;
+        }
         if (reporter != null) reporter.close();
         if (traffic != null) traffic.close();
         debugLog.close();
