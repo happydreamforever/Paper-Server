@@ -262,26 +262,47 @@ Recommended server settings (the plugin does not change the first two for you):
 Leave `transport.terrain-chunks-per-second` at `0` and `transport.near-terrain-first` at `false`: both
 save traffic only by making the world appear later.
 
-The table below was measured with 1.16.0, which still used both (3 chunks per second, waiting on).
+Measured on 2026-11-26 with view 4 and range 48, no waits: three maps (A cold ocean; B plains, forest,
+dripstone caves; C warm ocean), one desktop client on a 4-core test machine shared with the server,
+walking 4.3 blocks/s into new terrain for 150 s, one run each. KB/s = download plus upload without
+network headers (about 0.3-0.5 KB/s more). 1.16.0 is measured with its recommended waits (3 chunks per
+second and waiting for prediction), which made terrain appear tens of seconds later.
 
-Measured on 2026-11-26 with view 4, range 48 and a limit of 3 chunks per second: three maps, one desktop client on a 4-core test machine
-shared with the server, walking 4.3 blocks/s into new terrain for 150 s, one run each. KB/s = download
-plus upload without network headers (about 0.3-0.5 KB/s more).
+| Walking (average / worst 60 s / worst 10 s) | A | B | C |
+|---|---|---|---|
+| 1.16.0, with waits | 0.84 / 1.02 / 1.40 | 1.14 / 1.50 / 2.06 | 0.80 / 1.04 / 1.25 |
+| 1.17.0, normal map | 0.87 / 1.04 / 1.78 | 1.15 / 1.44 / 2.45 | 0.80 / 0.97 / 1.23 |
+| **1.17.0, pre-generated map** | **0.77 / 0.95 / 1.70** | **0.80 / 0.92 / 1.52** | **0.64 / 0.82 / 0.90** |
 
-| Map | Walking, 1.15.0 | Walking, 1.16.0 | Walking worst 60 s, 1.16.0 | Join worst 10 s, 1.15.0 | Join worst 10 s, 1.16.0 |
-|---|---|---|---|---|---|
-| cold ocean | 0.96 | 0.84 | 1.02 | 3.1 | 3.0 |
-| plains, forest, dripstone caves | 1.26 | 1.14 | 1.50 | 5.5 | 3.6 |
-| warm ocean | 0.86 | 0.80 | 1.04 | 5.7 | 3.6 |
+| Other phases, 1.17.0 pre-generated (average, worst 10 s) | A | B | C |
+|---|---|---|---|
+| Reconnecting (60 s) | 0.75 (3.8) | 0.77 (3.7) | 0.69 (3.5) |
+| Teleport into new terrain, then standing (93 s) | 2.1 (17.9) | 2.9 (24.7) | 2.2 (18.9) |
+| Joining for the first time (about 23 s) | 10.6 (23.3) | 14.2 (31.8) | 20.4 (42.6) |
 
-With 1.16.0: teleport worst 10 s 1.0-3.5 KB/s, reconnecting worst 10 s 3.6-4.4 KB/s, the first 30 s after
-stopping 0.35-0.54 KB/s. Without the chunk limit (cold ocean map): walking 1.02 KB/s, join worst 10 s 3.6.
+| Time until 81 of the chunks around the player have arrived (s), A / B / C | Join | Teleport | Reconnect |
+|---|---|---|---|
+| Without prediction | 5.3-5.6 / 5.5-6.3 / 7.6 | 8.1-8.4 / 8.5-8.6 / 7.8 | 2.5-3.3 |
+| 1.16.0, with waits | over 45 | 37 to over 45 | about 27 |
+| 1.17.0, normal map | 7.3 / 8.6 / 8.7 | 8.6 / 11.7 / 7.2 | 1.7-1.8 |
+| 1.17.0, pre-generated map | 5.9 / 5.4 / 7.4 | 2.8 / 3.7 / 3.8 | 1.7-1.8 |
 
-- **The 1 KB/s target** is met by the walking average on two of the three maps and after stopping. The
-  worst minute of walking is still slightly above it on all three, and joins are well above it.
-- **New terrain waits** a little after a join or teleport (`transport.near-terrain-first`).
-- **The phone has not been measured.** The gain from prediction depends on it generating terrain fast
-  enough, and 1.16.0 makes the client work harder (below).
+- **The 1 KB/s target** is met while walking on a pre-generated map, also in the worst minute, on all
+  three maps. Short stretches still reach 0.9-1.7 KB/s.
+- **Joining and teleporting somewhere new** cost 18-43 KB/s over their worst 10 seconds: the terrain
+  arrives before the client can have predicted it, and is not held back.
+- **The phone has not been measured.**
+
+Processor use while walking on that test machine (share of one core; client with software rendering):
+
+| | 1.16.0 | 1.17.0, normal map | 1.17.0, pre-generated map |
+|---|---|---|---|
+| Server | 68-81% | 67-86% | 18-21% |
+| Client | 80-97% | 106% (one run) | similar to the normal map |
+
+The client figures of 1.17.0 are from a run after a last fix to the hidden world's waiting (before it:
+123-142%); with waits off, 1.16.0 used 106% in the same kind of run. Peak memory: server 1.7-2.4 GB,
+client 1.8-2.0 GB.
 
 ## Server load of terrain prediction
 
