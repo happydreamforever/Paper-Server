@@ -137,6 +137,40 @@ class ChunkBodyCodecTest {
         }
     }
 
+    @Test void lightTheClientHoldsIsLeftOutOfAnUpdate() {
+        byte[] body = fixtures.get(0);
+        var parsed = ChunkBodyCodec.parse(body);
+        var tail = LightModel.parse(body, parsed.tailStart, parsed.end);
+        byte[] light = Arrays.copyOfRange(body, tail.beEnd, parsed.end);
+        LightReuse reuse = new LightReuse();
+        assertNull(reuse.update(7, light), "a chunk never sent holds nothing");
+        reuse.chunk(7, body);
+        byte[] shorter = reuse.update(7, light);
+        assertNotNull(shorter);
+        int arrays = tail.arrayStart.length;
+        assertEquals(light.length - arrays * (LightModel.ARRAY_BYTES + 1), shorter.length);
+        byte[] changed = light.clone();
+        changed[tail.arrayStart[0] - tail.beEnd] ^= 1;
+        assertEquals(shorter.length + LightModel.ARRAY_BYTES + 1, reuse.update(7, changed).length, "only the changed array is sent");
+        assertEquals(shorter.length, reuse.update(7, changed).length, "and is then held too");
+        reuse.forget(7);
+        assertNull(reuse.update(7, light));
+    }
+
+    @Test void fingerprintsTrustExactlyTheEqualParts() {
+        byte[] body = fixtures.stream().map(codec::canonical)
+            .filter(b -> ChunkBodyCodec.parse(b).sections.stream().anyMatch(s -> s.block.bits != 0)).findFirst().orElseThrow();
+        byte[] mine = ChunkCodecSupport.fingerprint(body);
+        long all = ChunkCodecSupport.trusted(mine, mine);
+        assertEquals(ChunkBodyCodec.USE_LIGHT | 0xffffffL, all);
+        var sections = ChunkBodyCodec.parse(body).sections;
+        int mixed = 0;
+        while (sections.get(mixed).block.bits == 0) mixed++;
+        byte[] other = body.clone();
+        other[sections.get(mixed).block.dataStart] ^= 1;
+        assertEquals(all & ~(1L << mixed), ChunkCodecSupport.trusted(mine, ChunkCodecSupport.fingerprint(other)));
+    }
+
     @Test void lightIsCodedNotCarriedVerbatim() {
         for (byte[] body : fixtures) {
             ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);

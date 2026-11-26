@@ -45,6 +45,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
      * stop costing one network frame (and TCP packet) each. Offered by solecraft.10 and later.
      */
     public static final String INLINE_CAPABILITY = "neb:inline_frames_v1";
+    /** The client keeps the server's light arrays and restores the ones a neb:light frame leaves out. */
+    public static final String LIGHT_REUSE_CAPABILITY = "neb:light_reuse_v1";
     public static final int IDENTIFIER_BYTES_SAVED = AGGREGATE.length() - COMPACT_AGGREGATE.length();
     public static final String HELLO = "neb:paper_handshake";
     public static final String EARLY_CAPABILITY = "neb:early_transport_v1";
@@ -121,8 +123,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private long codecChunks, codecOriginalBytes, codecEncodedBytes;
     /** The client also generates the baseline world; regions it reports ready may be coded against it. */
     private boolean baselineOffered;
+    /** What light this client holds; null when it cannot restore left-out arrays. */
+    private net.solecraft.networkcompression.chunkcodec.LightReuse lightReuse;
+    private long lightFrames, lightBytesLeftOut;
     /** Regions the client holds, each with a fingerprint of every baseline chunk as the client generated it. */
-    private final java.util.Map<Long, byte[]> readyRegions = new java.util.concurrent.ConcurrentHashMap<>();
+    private final java.util.Map<Long, byte[][]> readyRegions = new java.util.concurrent.ConcurrentHashMap<>();
     private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, differingSections;
     public boolean baselineOffered() { return baselineOffered; }
     private long inlineFramesSent;
@@ -189,6 +194,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
                                              boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
                                              boolean chunkCodecCapable, boolean baselineCapable) {
+        return install(listener, options, earlyCapable, compactCapable, fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable, false);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
+                                             boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
+                                             boolean chunkCodecCapable, boolean baselineCapable, boolean lightCapable) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
         handler.earlyCapable = earlyCapable;
@@ -197,6 +207,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.inlineFrames = inlineCapable;
         handler.chunkCodec = inlineCapable && chunkCodecCapable;
         handler.baselineOffered = handler.chunkCodec && baselineCapable;
+        if (inlineCapable && lightCapable) handler.lightReuse = new net.solecraft.networkcompression.chunkcodec.LightReuse();
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -311,9 +322,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 });
                 flushPending();
                 ctx.write(message, promise);
+                // This chunk reached the client without being recorded.
+                if (lightReuse != null) lightReuse.clear();
                 return;
             }
         }
+        // Every packet from here on reaches the client, so this is where its light is remembered.
+        byte[] reusedLight = lightReuse == null || type == null ? null : followLight(type, copy);
         if ("minecraft:bundle_delimiter".equals(type)) {
             // Delimiters are pipeline structure, never gameplay packets. Aggregating
             // only the members would defer their replay until after the vanilla
@@ -364,7 +379,46 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             recordFullChunk(reason, copy);
             if (chunkCodec && !passingBundle && encodeChunk(copy, promise)) { source.release(); return; }
         }
+        if (reusedLight != null) {
+            lightFrames++;
+            enqueue("neb:light", reusedLight, promise);
+            source.release();
+            return;
+        }
         enqueue(ctx, type, copy, source, promise);
+    }
+
+    /** Keeps track of the client's light and, for a light update, returns the shorter neb:light frame if there is one. */
+    private byte[] followLight(String type, ByteBuf packetBody) {
+        int start = packetBody.readerIndex(), length = packetBody.readableBytes();
+        switch (type) {
+            case "minecraft:level_chunk_with_light" -> {
+                if (length > 8) {
+                    int x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
+                    byte[] body = new byte[length - 8];
+                    packetBody.getBytes(start + 8, body);
+                    lightReuse.chunk(((long) z << 32) | (x & 0xffffffffL), body);
+                }
+            }
+            case "minecraft:forget_level_chunk" -> { if (length == 8) lightReuse.forget(packetBody.getLong(start)); }
+            case "minecraft:respawn", "minecraft:start_configuration", "minecraft:login" -> lightReuse.clear();
+            case "minecraft:light_update" -> {
+                FriendlyByteBuf in = new FriendlyByteBuf(packetBody.duplicate());
+                int x = in.readVarInt(), z = in.readVarInt(), header = in.readerIndex() - start;
+                byte[] data = new byte[in.readableBytes()];
+                in.readBytes(data);
+                byte[] shorter = lightReuse.update(((long) z << 32) | (x & 0xffffffffL), data);
+                if (shorter != null) {
+                    byte[] frame = new byte[header + shorter.length];
+                    packetBody.getBytes(start, frame, 0, header);
+                    System.arraycopy(shorter, 0, frame, header, shorter.length);
+                    lightBytesLeftOut += data.length - shorter.length;
+                    return frame;
+                }
+            }
+            default -> { }
+        }
+        return null;
     }
     /** Moves one encoded packet body into the next aggregate and releases the encoded original. */
     private void enqueue(ChannelHandlerContext ctx, String type, ByteBuf body, ByteBuf source, ChannelPromise promise) {
@@ -525,15 +579,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         boolean usedBaseline = false;
         var baselineWorld = baselineOffered && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
             ? net.solecraft.networkcompression.baseline.BaselineWorld.get() : null;
-        byte[] clientHashes = baselineWorld == null || baselineWorld.minY() != minY ? null
+        byte[][] clientHashes = baselineWorld == null || baselineWorld.minY() != minY ? null
             : readyRegions.get(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
                 net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(x), net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(z)));
         if (clientHashes != null) {
             var baseline = baselineWorld.chunk(x, z);
             if (baseline != null) {
                 // Only parts the client holds identically may be referred to; a wrong one forces a second, full send.
-                long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(), clientHashes,
-                    net.solecraft.networkcompression.baseline.BaselineWorld.slot(x, z) * net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.FINGERPRINT_BYTES);
+                long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(),
+                    clientHashes[net.solecraft.networkcompression.baseline.BaselineWorld.slot(x, z)]);
                 if (use != 0) {
                     try { encoded = support.encodeWithBaseline(snapshot, minY, baseline.body(), use); }
                     catch (RuntimeException failure) { encoded = null; }
@@ -723,9 +777,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     long key = net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(rx, rz);
                     held.add(key);
                     if (data.readBoolean()) {
-                        byte[] hashes = new byte[64 * net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.FINGERPRINT_BYTES];
-                        data.readBytes(hashes);
-                        readyRegions.put(key, hashes);
+                        byte[][] chunks = new byte[64][];
+                        for (int slot = 0; slot < 64; slot++) {
+                            int head = data.readerIndex();
+                            int mask = data.getUnsignedMedium(head + 2);
+                            chunks[slot] = new byte[net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.FINGERPRINT_HEAD + Integer.bitCount(mask)];
+                            data.readBytes(chunks[slot]);
+                        }
+                        readyRegions.put(key, chunks);
                     }
                 }
                 requireEnd(data);
@@ -902,6 +961,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private void cleanup() {
         if (closed) return;
         logSummary("neb_closed");
+        if (lightReuse != null) console("light: " + lightFrames + " updates shortened, " + lightBytesLeftOut / 1000 + " KB of unchanged arrays left out");
         if (baselineOffered) {
             console("baseline: " + baselineChunks + " chunks coded against the client's own terrain"
                 + (baselineChunks > 0 ? " (avg " + baselineEncodedBytes / baselineChunks + " B)" : "")

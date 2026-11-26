@@ -148,6 +148,9 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         }
     }
 
+    /** How far beyond a player's view distance (in chunks) baseline terrain is prepared. */
+    private static final int BASELINE_AHEAD = 8;
+
     /** Creates the baseline world on the first tick (worlds are not yet loaded during onEnable) and keeps regions near players generated. */
     private void startBaseline() {
         getServer().getScheduler().runTask(this, () -> {
@@ -172,18 +175,22 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                     var connection = connections.get(player.getUniqueId());
                     if (connection == null || !connection.baselineOffered()) continue;
                     if (player.getWorld().getEnvironment() != org.bukkit.World.Environment.NORMAL || net.solecraft.networkcompression.baseline.BaselineWorld.isBaselineWorld(player.getWorld())) continue;
-                    players.add(new int[] {
-                        net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockX() >> 4),
-                        net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(player.getLocation().getBlockZ() >> 4)});
+                    players.add(new int[] {player.getLocation().getBlockX() >> 4, player.getLocation().getBlockZ() >> 4,
+                        player.getSendViewDistance() + BASELINE_AHEAD});
                 }
                 if (players.isEmpty()) return;
-                // Every region within 2 of a player, nearest to any player first.
+                // Every region reaching within the view distance plus a margin of a player, nearest first (as the client chooses).
                 var wanted = new java.util.LinkedHashMap<Long, long[]>();
-                for (int[] p : players) for (int dz = -2; dz <= 2; dz++) for (int dx = -2; dx <= 2; dx++) {
-                    long key = net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(p[0] + dx, p[1] + dz);
-                    long distance = (long) dx * dx + (long) dz * dz;
-                    long[] known = wanted.get(key);
-                    if (known == null || distance < known[2]) wanted.put(key, new long[] {p[0] + dx, p[1] + dz, distance});
+                int size = net.solecraft.networkcompression.baseline.BaselineWorld.REGION;
+                for (int[] p : players) {
+                    for (int rz = Math.floorDiv(p[1] - p[2], size); rz <= Math.floorDiv(p[1] + p[2], size); rz++) {
+                        for (int rx = Math.floorDiv(p[0] - p[2], size); rx <= Math.floorDiv(p[0] + p[2], size); rx++) {
+                            long key = net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(rx, rz);
+                            long dx = rx * size + size / 2 - p[0], dz = rz * size + size / 2 - p[1], distance = dx * dx + dz * dz;
+                            long[] known = wanted.get(key);
+                            if (known == null || distance < known[2]) wanted.put(key, new long[] {rx, rz, distance});
+                        }
+                    }
                 }
                 var ordered = new java.util.ArrayList<>(wanted.values());
                 ordered.sort(java.util.Comparator.comparingLong(region -> region[2]));
@@ -214,7 +221,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         boolean baselineCapable = chunkCodecCapable && net.solecraft.networkcompression.baseline.BaselineWorld.get() != null
             && player.getListeningPluginChannels().contains(codecSupport.baselineCapability());
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
-            fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable);
+            fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable,
+            inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_REUSE_CAPABILITY));
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 
