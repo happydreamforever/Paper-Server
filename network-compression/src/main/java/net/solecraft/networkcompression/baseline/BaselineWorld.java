@@ -31,14 +31,14 @@ import org.bukkit.plugin.Plugin;
  * a phone's own vanilla generation produces, so a chunk can be sent as its differences from this one.
  * <p>
  * Regions are 8x8 chunks on a grid fixed by the protocol (region r covers chunks 8r..8r+7). Each region is
- * generated in the exact order the client uses (a 10x10 block to CARVERS, then FEATURES one chunk at a
- * time in row-major order, then FULL on the inner 8x8), because vanilla generation is only repeatable
- * for a fixed order. Generation is asynchronous and one region runs at a time.
+ * generated in the stages the client uses (a 10x10 block to CARVERS, then FEATURES one chunk at a time in
+ * row-major order, then FULL on the inner 8x8), because vanilla generation is only repeatable for a fixed
+ * order of features. Only the regions clients ask for are generated, asynchronously, one region at a time.
  */
 public final class BaselineWorld {
     public static final int REGION = 8;
     private static final Executor GENERATION = ForkJoinPool.commonPool();
-    private static final int KEPT_REGIONS = 30, MAX_QUEUE = 30;
+    private static final int MIN_KEPT = 32, MAX_KEPT = 256, KEPT_PER_PLAYER = 20, MAX_QUEUE = 128;
     private static final String NAME = "neb_baseline";
     private static volatile BaselineWorld instance;
 
@@ -53,6 +53,7 @@ public final class BaselineWorld {
     private final ArrayDeque<Long> queue = new ArrayDeque<>();
     private final Set<Long> queued = new HashSet<>();
     private boolean running;
+    private int kept = MIN_KEPT;
     private long generated, generatedNanos;
 
     /** One generated region: per chunk (row-major in the region) its packet body, as a client receives it. */
@@ -140,8 +141,11 @@ public final class BaselineWorld {
         if (!running) startNext();
     }
 
+    /** Keeps enough finished regions for this many players using prediction. */
+    public synchronized void players(int count) { kept = Math.max(MIN_KEPT, Math.min(MAX_KEPT, 12 + KEPT_PER_PLAYER * count)); }
+
     /**
-     * Replaces the waiting regions with exactly these (nearest first): a moving player must never wait behind
+     * Replaces the waiting regions with exactly these (most urgent first): a moving player must never wait behind
      * regions it has already left. A region that is being generated finishes first.
      */
     public synchronized void want(java.util.List<long[]> regions) {
@@ -157,8 +161,21 @@ public final class BaselineWorld {
         if (!running) startNext();
     }
 
-    /** Index of a chunk inside its region, as used in a client's fingerprint list. */
-    public static int slot(int chunkX, int chunkZ) { return Math.floorMod(chunkZ, REGION) * REGION + Math.floorMod(chunkX, REGION); }
+    /** Regions a client may have generated at once, and how far beyond its view distance (in chunks) they may lie. */
+    private static final int MAX_ASKED = 24, ASKED_REACH = 24;
+
+    /**
+     * The part of a client's request that is honoured: the first regions whose centre lies near the player.
+     * A client chooses what is generated, but must not make the server generate terrain anywhere it likes.
+     */
+    public static long[] nearby(long[] asked, int chunkX, int chunkZ, int viewDistance) {
+        int reach = Math.max(2, viewDistance) + ASKED_REACH;
+        return java.util.Arrays.stream(asked).filter(key -> Math.abs((long) (int) key * REGION + REGION / 2 - chunkX) <= reach
+            && Math.abs((long) (int) (key >> 32) * REGION + REGION / 2 - chunkZ) <= reach).limit(MAX_ASKED).toArray();
+    }
+
+    /** Index of a chunk inside its region. */
+    private static int slot(int chunkX, int chunkZ) { return Math.floorMod(chunkZ, REGION) * REGION + Math.floorMod(chunkX, REGION); }
 
 
     public synchronized String status() {
@@ -171,13 +188,20 @@ public final class BaselineWorld {
         if (key == null) { running = false; return; }
         running = true;
         queued.remove(key);
+        // The region that was just finished may have been asked for again meanwhile.
+        if (ready.containsKey(key)) { startNext(); return; }
         int rx = (int) (long) key, rz = (int) (key >> 32);
         long started = System.nanoTime();
         Region region = new Region();
         ServerChunkCache source = level.getChunkSource();
         int x0 = rx * REGION, z0 = rz * REGION;
-        CompletableFuture<?> chain = CompletableFuture.completedFuture(null);
-        for (int z = z0 - 1; z <= z0 + REGION; z++) for (int x = x0 - 1; x <= x0 + REGION; x++) chain = step(chain, source, x, z, ChunkStatus.CARVERS, null);
+        // Noise, surface and carvers of a chunk depend on nothing generated here, so all of them may run at
+        // once; features write into their neighbours and must follow the client's order, one chunk at a time.
+        var terrain = new java.util.ArrayList<CompletableFuture<?>>();
+        for (int z = z0 - 1; z <= z0 + REGION; z++) for (int x = x0 - 1; x <= x0 + REGION; x++) {
+            terrain.add(step(CompletableFuture.completedFuture(null), source, x, z, ChunkStatus.CARVERS, null));
+        }
+        CompletableFuture<?> chain = CompletableFuture.allOf(terrain.toArray(CompletableFuture<?>[]::new));
         for (int z = z0 - 1; z <= z0 + REGION; z++) for (int x = x0 - 1; x <= x0 + REGION; x++) chain = step(chain, source, x, z, ChunkStatus.FEATURES, null);
         for (int z = z0; z < z0 + REGION; z++) for (int x = x0; x < x0 + REGION; x++) chain = step(chain, source, x, z, ChunkStatus.FULL, null);
         // Serialize only once every inner chunk is complete, as the client does, so the light matches.
@@ -195,7 +219,7 @@ public final class BaselineWorld {
                 if (failure == null) {
                     ready.put(key, region);
                     generated++; generatedNanos += System.nanoTime() - started;
-                    while (ready.size() > KEPT_REGIONS) { var it = ready.keySet().iterator(); it.next(); it.remove(); }
+                    while (ready.size() > kept) { var it = ready.keySet().iterator(); it.next(); it.remove(); }
                 } else log.warning("Baseline region " + rx + "," + rz + " failed: " + failure);
                 startNext();
             }

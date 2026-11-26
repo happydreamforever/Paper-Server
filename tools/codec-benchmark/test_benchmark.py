@@ -111,6 +111,9 @@ class FamilyTest(unittest.TestCase):
                          [('neb:entity_sync_delta', 5)])
         self.assertEqual(list(families.packets(keepalive + tick, index, fields=True, direction='c2s')),
                          [('minecraft:keep_alive', 11), ('minecraft:client_tick_end', 3)])
+        movement = bytes([3, 3, 4, 1, 2, 4, 6])
+        self.assertEqual(list(families.packets(movement, index, fields=True, direction='c2s')),
+                         [('minecraft:move_player_compact', 7)])
         for body, fields, direction in ((entity, False, 's2c'), (entity, True, 'c2s'),
                                         (keepalive, True, 's2c'), (b'\x03\x03\x00', True, 'c2s'),
                                         (b'\x03\x01\x00', True, 'c2s'), (b'\x03\x02\x01x', True, 'c2s')):

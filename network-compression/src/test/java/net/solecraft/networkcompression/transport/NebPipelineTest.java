@@ -572,13 +572,13 @@ class NebPipelineTest {
             assertEquals(List.of("neb:chunk_v2"), entries.stream().map(Entry::type).toList());
             var frame = new FriendlyByteBuf(Unpooled.wrappedBuffer(entries.getFirst().body()));
             try {
-                assertEquals(4, frame.readInt()); assertEquals(-5, frame.readInt());
-                long hash = frame.readLong(); // the server hashes the canonical (heightmap-ordered) body, not the fixture's order
-                int zigzag = frame.readVarInt(); int minY = (zigzag >>> 1) ^ -(zigzag & 1);
+                assertEquals(8, frame.readVarInt()); assertEquals(9, frame.readVarInt()); // zigzag 4 and -5
+                int hash = frame.readInt(); // the server hashes the canonical (heightmap-ordered) body, not the fixture's order
+                int minY = frame.readByte() * 16;
                 byte[] coded = new byte[frame.readableBytes()]; frame.readBytes(coded);
                 assertTrue(coded.length < snapshot.length);
                 byte[] rebuilt = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get().decode(coded, minY);
-                assertEquals(NebPaperConnection.snapshotHash(rebuilt), hash);
+                assertEquals((int) (NebPaperConnection.snapshotHash(rebuilt) >>> 32), hash);
                 assertEquals(snapshot.length, rebuilt.length);
             } finally { frame.release(); }
         assertEquals(1, metric("codecChunks"));
@@ -588,6 +588,60 @@ class NebPipelineTest {
             assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         assertEquals(1, metric("codecChunks"));
         }
+    }
+    @Test void aStoringClientGetsAReferenceTheSecondTimeWithoutAnnouncingTheChunk() throws Exception {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, false, false, new NebPaperConnection.Extras(false, true));
+        channel.runPendingTasks();
+        Payload register = readOutbound();
+        assertTrue(new String(register.data(), java.nio.charset.StandardCharsets.UTF_8).contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY));
+        enable();
+        byte[] snapshot = codecFixture();
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(encodedChunk(4, -5, snapshot));
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            channel.writeOutbound(encodedChunk(4, -5, snapshot));
+            assertEquals(List.of("neb:chunk_hash"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // It did not have it after all: the ordinary packet follows, not another reference.
+            receive("neb:chunk_request", out -> { out.writeInt(4); out.writeInt(-5); });
+            channel.writeOutbound(encodedChunk(4, -5, snapshot));
+            assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+    }
+    @Test void compactMovementFramesBecomeVanillaPacketsInOrder() {
+        drainOutbound(); channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), true, true, true,
+            false, false, false, false, new NebPaperConnection.Extras(true, false));
+        channel.runPendingTasks();
+        assertTrue(new String(readOutbound().data(), java.nio.charset.StandardCharsets.UTF_8).contains(NebPaperConnection.MOVE_CAPABILITY));
+        negotiateFields(readOutbound(), 3);
+        var writer = new MoveCodec();
+        receiveFieldFrames(out -> {
+            for (int tick = 0; tick < 3; tick++) {
+                var body = java.nio.ByteBuffer.allocate(33).putDouble(700.5 + tick * 0.25).putDouble(110).putDouble(-3.75)
+                    .putFloat(-90).putFloat(20).put((byte) 1);
+                byte[] frame = writer.encode(true, true, body.array());
+                out.writeVarInt(3); out.writeVarInt(MoveCodec.FIELD_KIND); out.writeVarInt(frame.length); out.writeBytes(frame);
+                out.writeVarInt(3); out.writeVarInt(2); out.writeVarInt(0);
+            }
+        });
+        for (int tick = 0; tick < 3; tick++) {
+            var move = assertInstanceOf(ServerboundMovePlayerPacket.PosRot.class, channel.readInbound());
+            assertEquals(700.5 + tick * 0.25, move.getX(0), 1e-6);
+            assertEquals(110, move.getY(0), 1e-6);
+            assertEquals(-3.75, move.getZ(0), 1e-6);
+            assertEquals(-90, move.getYRot(0), 1e-3);
+            assertTrue(move.isOnGround());
+            assertInstanceOf(ServerboundClientTickEndPacket.class, channel.readInbound());
+        }
+        assertNull(channel.readInbound()); assertTrue(channel.isActive());
+    }
+    @Test void movementFramesNeedNegotiation() {
+        negotiateFields(installFields(), 3);
+        receiveFieldFrames(out -> { out.writeVarInt(3); out.writeVarInt(MoveCodec.FIELD_KIND); out.writeVarInt(1); out.writeByte(0); });
+        assertFalse(channel.isActive()); assertNull(channel.readInbound());
     }
     @Test void chunkCodecStaysOffUnlessTheClientNegotiatedIt() throws Exception {
         installInline(); enable();

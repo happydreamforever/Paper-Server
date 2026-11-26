@@ -102,6 +102,7 @@ Protocol 3 recordings use kind `neb:aggregate_fields_v1` for the actual
 `aggregate_raw` bytes fed to Zstd. The family inspector accepts namespace-3
 markers only for this kind and validates marker direction/length. Entity repeat
 bytes are labeled `neb:entity_sync_delta`, not expanded terrain/entity sizes.
+Compact movement (plugin 1.14.0) is labeled `minecraft:move_player_compact`.
 Codec replay compares those compressor inputs directly; it does not credit the
 larger reconstructed packets as wire savings. Legacy recordings retain their
 original interpretation.

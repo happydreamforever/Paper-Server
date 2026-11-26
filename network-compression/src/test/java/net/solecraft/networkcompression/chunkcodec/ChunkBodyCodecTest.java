@@ -151,6 +151,23 @@ class ChunkBodyCodecTest {
         assertEquals(all & ~(1L << mixed), ChunkCodecSupport.trusted(mine, ChunkCodecSupport.fingerprint(other)));
     }
 
+    /** Sections of one block state still differ by biome between the two generators now and then. */
+    @Test void anotherBiomeInAUniformSectionWithdrawsTrustFromThoseSectionsOnly() {
+        byte[] body = fixtures.stream().map(codec::canonical)
+            .filter(b -> ChunkBodyCodec.parse(b).sections.stream().anyMatch(s -> s.block.bits == 0 && b[s.biomeStart] == 0)).findFirst().orElseThrow();
+        byte[] mine = ChunkCodecSupport.fingerprint(body);
+        var sections = ChunkBodyCodec.parse(body).sections;
+        long singles = 0;
+        int changed = -1;
+        for (int i = 0; i < sections.size(); i++) if (sections.get(i).block.bits == 0) {
+            singles |= 1L << i;
+            if (changed < 0 && body[sections.get(i).biomeStart] == 0) changed = i;
+        }
+        byte[] other = body.clone();
+        other[sections.get(changed).biomeStart + 1] ^= 1; // the one biome of that section
+        assertEquals(ChunkCodecSupport.trusted(mine, mine) & ~singles, ChunkCodecSupport.trusted(mine, ChunkCodecSupport.fingerprint(other)));
+    }
+
     @Test void lightIsCodedNotCarriedVerbatim() {
         for (byte[] body : fixtures) {
             ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(body);
@@ -167,7 +184,7 @@ class ChunkBodyCodecTest {
             byte[] encoded = codec.encode(body, MIN_Y);
             int p = 0;
             while ((encoded[p++] & 0x80) != 0) { /* length of verbatim part */ }
-            if (encoded[p + 1] == 1) derived++;
+            if ((encoded[p] & 64) != 0 || encoded[p + 1] == 1) derived++; // computed from the blocks, usual or listed
         }
         assertEquals(fixtures.size(), derived, "every real chunk's heightmaps follow from its blocks");
     }
@@ -191,7 +208,7 @@ class ChunkBodyCodecTest {
         System.out.println("capability " + name);
         assertTrue(name.startsWith(ChunkCodecSupport.CAPABILITY_PREFIX));
         assertEquals(ChunkCodecSupport.CAPABILITY_PREFIX.length() + 16, name.length());
-        assertEquals("neb:chunk_codec_v1/c4d5d936ed0c072f", name, "the client test pins the same name");
+        assertEquals("neb:chunk_codec_v1/c2618deb0939725c", name, "the client test pins the same name");
         assertEquals(name, ChunkCodecSupport.load(info).capability());
     }
 
@@ -233,7 +250,7 @@ class ChunkBodyCodecTest {
             encodedCount++; original += body.length; wire += encoded.length;
             int p = 0;
             while ((encoded[p++] & 0x80) != 0) { /* skip */ }
-            if (encoded[p + 1] == 1) derived++;
+            if ((encoded[p] & 64) != 0 || encoded[p + 1] == 1) derived++; // computed from the blocks, usual or listed
         }
         System.out.printf("corpus: %d chunks, %d encoded and verified, heightmaps derived %d, %d -> %d bytes%n",
             chunks.size(), encodedCount, derived, original, wire);

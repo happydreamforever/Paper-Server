@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 4
+config-version: 5
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -27,13 +27,20 @@ transport:
   # (solecraft.11+) built with the same model; others get ordinary chunk packets.
   chunk-codec: true
   # Also generate a second world ('neb_baseline') with this world's seed and send chunks as their
-  # differences from what a capable client (solecraft.20+) generates itself in the background.
+  # differences from what a capable client (solecraft.28+) generates itself in the background.
   # Reveals the world seed to those clients, so it switches itself off when anti-xray is enabled.
-  # Costs some server CPU and disk; needs chunk-codec. Set false to disable.
+  # Costs server CPU and memory (about half a processor core and 1 GB for one exploring player);
+  # needs chunk-codec. Set false to disable.
   baseline: true
+  # After a join or a long teleport, send only the nearby terrain at once and the rest as the client's
+  # own terrain gets ready (at most 45 s), where it costs about a tenth. Needs baseline.
+  near-terrain-first: true
+  # Let capable clients write their movement packets compactly: positions rounded to less than a
+  # millionth of a block, rotations to 1/64 degree. Needs field-codec.
+  compact-movement: true
   # Most chunks per second sent to each player; 0 leaves Paper's own limit (75). Lower values keep joining,
   # teleporting and exploring within a small bandwidth budget, but terrain appears later: walking needs
-  # about 4 chunks per second at view distance 6. Applies to every player, with or without the client mod.
+  # about 3 chunks per second at view distance 4 or 5. Applies to every player, with or without the client mod.
   # Paper does not go below 1.
   terrain-chunks-per-second: 0
 

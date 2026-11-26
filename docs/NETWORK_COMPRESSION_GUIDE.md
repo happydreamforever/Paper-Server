@@ -1,6 +1,6 @@
 # Network compression: usage guide
 
-Server plugin **SolecraftNetworkCompression 1.2.0** and client mod **amethyst-neb `1.21.11-2+solecraft.10`**,
+Server plugin **SolecraftNetworkCompression 1.14.0** and client mod **amethyst-neb `1.21.11-2+solecraft.28`**,
 branch `feature/network-bandwidth-optimization` in both repositories. This file is identical in
 Paper-Server and Amethyst-Android. For problems, see the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md).
@@ -14,9 +14,16 @@ Paper-Server and Amethyst-Android. For problems, see the
   data, so both sides batch: the server collects up to `transport.batch-wait-ms` of packets, and
   with solecraft.10 also puts entity-spawn bundles, terrain cache references and keep-alives inside
   those batches (*inline frames*). The client sends movement and tick packets together every
-  `transport.uploadBatchMs`, while attacks, block use, digging, inventory and chat go out at once.
+  `transport.uploadBatchMs` (400 ms), while attacks, block use, digging, inventory and chat go out at once.
 - **Persistent terrain cache.** The client stores received chunks on the device. When it already
-  has a chunk, the server sends a ~30-byte reference instead of the chunk.
+  has a chunk, the server sends a ~16-byte reference instead of the chunk.
+- **Compact terrain and light.** New chunks are sent in a coding both sides share (about 2.5 KB
+  instead of about 36 KB raw), and light updates as the values that changed.
+- **Terrain prediction.** The client generates the world around it from the seed, and the server
+  sends only how the real chunk differs (about 200 bytes). The server keeps its own copy of that
+  generated terrain in the `neb_baseline` world and generates only what clients ask for. After a join
+  or long teleport the near terrain arrives first and the rest as prediction gets ready.
+- **Compact movement.** The client writes movement packets in a few bytes each.
 - **Live traffic reports.** The server console shows each player's traffic every few seconds,
   with **peak** rates, and prints a summary when they leave. The client writes one summary line
   per session to its game log.
@@ -26,7 +33,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 
 | Side | File | Where it goes | Contains |
 |---|---|---|---|
-| Server | `solecraft-network-compression-1.2.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
+| Server | `solecraft-network-compression-1.14.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
 | Client | `amethyst-neb.jar` | inside the APK; the launcher copies it to `<gameDir>/mods/` | mod + the Fabric API modules it uses + Zstd + LevelDB |
 
 Exactly one file per side. Keep only one `solecraft-network-compression-*.jar` in `plugins/`.
@@ -34,10 +41,10 @@ The APK no longer ships `fabric-api-neb.jar`: on the first launch after upgradin
 renames an old copy to `fabric-api-neb.jar.disabled-by-neb`, unless another installed mod still
 needs Fabric API. Android Zstd natives come from the APK, so update the APK, not just the jar.
 
-Upgrading one side at a time is fine: protocols 1, 2 and 3 are negotiated as before. Inline frames
-need both new sides (plugin 1.2.0 and solecraft.10); upload batching is client-only and works with
-any plugin version. **Check the client version after installing an APK**: the game log must list
-`neb-fabric 1.21.11-2+solecraft.10`, with the Fabric API modules nested under it and no separate
+**Upgrade both sides together.** Plugin 1.14.0 and solecraft.28 share a new chunk coding and
+prediction protocol; with a mixed pair the connection is still compressed, but chunks are sent plain
+and without prediction. **Check the client version after installing an APK**: the game log must list
+`neb-fabric 1.21.11-2+solecraft.28`, with the Fabric API modules nested under it and no separate
 `fabric-api` mod.
 
 ## Build
@@ -50,7 +57,7 @@ Gradle calls):
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Result: `network-compression\build\libs\solecraft-network-compression-1.2.0.jar`.
+Result: `network-compression\build\libs\solecraft-network-compression-1.14.0.jar`.
 
 Client, from the Amethyst-Android checkout:
 
@@ -76,10 +83,10 @@ To build and test only the mod: `cd docs\neb-mod` then `.\gradlew.bat test bundl
 
 Old settings are migrated automatically on first start:
 
-- server `config.yml` from 1.0.x or 1.1.x is rewritten as version 3 with every value you set kept,
-  new keys added and current comments; the old file stays as `config.v1.yml.bak` or
-  `config.v2.yml.bak`, and the console lists what changed (for example a recommendation when your
-  `batch-wait-ms` is below the new default of 100);
+- an older server `config.yml` is rewritten as version 5 with every value you set kept, new keys
+  added and current comments; the old file stays as `config.v<N>.yml.bak`, and the console lists what
+  changed (for example a recommendation when your `batch-wait-ms` is below the default of 100);
+- a client file that still holds the old upload window of 200 ms moves to the new default of 400;
 - client `NotEnoughBandwidthConfig.json` becomes `solecraft-network-compression.json`; the old file
   is renamed `NotEnoughBandwidthConfig.json.migrated`.
 
@@ -92,11 +99,15 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.enabled` | `true` | Offer compressed transport to capable clients. |
 | `transport.batch-wait-ms` | `100` | Longest time server-to-client packets wait to be batched (1-250). Larger means fewer network packets but up to this much extra delay on entity and world updates; chat, teleports and chunk batches never wait. Files from 1.1.x keep their old value (usually 20). |
 | `transport.early-terrain-gate` | `true` | Hold the first terrain until the client's transport is ready, so it is compressed and can use cache references. |
-| `transport.initial-terrain-wait-ms` | `15000` | Give up waiting and send the held terrain after this long (1000-60000). |
+| `transport.initial-terrain-wait-ms` | `45000` | Give up waiting and send the held terrain after this long (1000-60000). |
 | `transport.compact-headers` | `true` | Protocol 2: 5-byte aggregate channel name. |
 | `transport.field-codec` | `true` | Protocol 3: compact keep-alive/tick frames and entity repeats (needs compact-headers). |
 | `transport.inline-frames` | `true` | Put entity-spawn bundles, terrain cache references and keep-alives inside the batches instead of separate packets. Only used with clients that advertise it (solecraft.10+). |
-| `transport.chunk-codec` | `true` | Send uncached terrain in the lossless block-state coding (about 60% smaller before stream compression). Needs `inline-frames` and a solecraft.11+ client with the same model. |
+| `transport.chunk-codec` | `true` | Send uncached terrain in the lossless chunk coding. Needs `inline-frames` and a client with the same model. |
+| `transport.baseline` | `true` | Predict terrain from the world seed on both ends. Creates the `neb_baseline` world, sends the seed to the client, and turns itself off when anti-xray is enabled. Costs server CPU and memory. |
+| `transport.near-terrain-first` | `true` | After a join or long teleport send only nearby terrain at once and widen to the full distance as prediction covers it (at most 45 s). Needs `baseline`. |
+| `transport.compact-movement` | `true` | Let capable clients write movement packets compactly (positions rounded to under a millionth of a block, rotation to 1/64 degree). Needs `field-codec`. |
+| `transport.terrain-chunks-per-second` | `0` | Cap on chunks sent to each player per second (Paper's own limit, minimum 1; `0` keeps it). Bounds join, teleport and exploring traffic; terrain appears later. Applies to every player. **3 is recommended.** |
 | `console.enabled` | `true` | Live traffic lines on the console. |
 | `console.interval-seconds` | `10` | One line per player every N seconds; `0` = only connect/disconnect lines. |
 | `console.quiet-below-bytes-per-second` | `0` | Skip a player's line while below this rate; `0` = always print. |
@@ -121,7 +132,9 @@ Restart the game after editing. JSON has no comments; this table is the referenc
 |---|---|---|
 | `transport.compressionLevel` | `3` | Zstd level for client-to-server data (1-19). |
 | `transport.windowLog` | `21` | Zstd history window, 2^N bytes (21-25). |
-| `transport.uploadBatchMs` | `200` | Longest time movement, tick and keep-alive packets wait to share one upload (20-500). Attacks, block use, digging, inventory, chat and respawn are sent immediately, together with anything queued before them. |
+| `transport.uploadBatchMs` | `400` | Longest time movement, tick and keep-alive packets wait to share one upload (20-500). Attacks, block use, digging, inventory, chat and respawn are sent immediately, together with anything queued before them. Others see your movement up to this much later. |
+| `transport.chunkCodec` | `true` | Accept the lossless chunk coding. |
+| `transport.baseline` | `true` | Generate the server's terrain in the background so new chunks arrive as differences. Costs CPU and memory (about 1 GB on a desktop client); turn off on weak phones. |
 | `cache.enabled` | `true` | Persistent terrain cache in `<gameDir>/neb_cache/`. |
 | `cache.maxSizeMB` | `256` | Cache size target in MiB (at least 16). |
 | `logging.sessionSummary` | `true` | One summary line per server session in the game log (`latestlog.txt`). |
@@ -201,30 +214,33 @@ The client game log gets, per session:
 
 ## Lowering bandwidth further
 
-Measured in the 11.23.01 live test (one player, exploring at night, view distance 4):
+Recommended server settings (the plugin does not change the first two for you):
 
-- **Peaks are new terrain.** Full chunks were 81% of downstream bytes and 92% of the 10 s peak,
-  at about 7.5 KB per chunk after compression. Walking into unexplored terrain needs 2-3 new chunks
-  per second (18-23 KB/s), so no setting brings exploration to 1 KB/s; the terrain cache (0 misses,
-  80-92% of chunks served from it) is what keeps revisits cheap. Only pre-filling the cache
-  (planned) addresses first visits.
-- **Without new terrain, entities dominate** (about 0.75 of 0.96 KB/s downstream). Settings that
-  cut this, in order of effect:
-  - Bats are pure decoration and were the busiest entities (16-33 packets/s). Set
-    `spawn-limits.ambient: 0` in `bukkit.yml` (or per world in Paper's world config); existing bats
-    disappear when they despawn.
-  - RoseStacker sent stack nametags (163-byte "2x Pillager" texts) about 4 times a second, also for
-    mobs the player could not see. Turn off its dynamic (per-player) nametag updates, or stack tags,
-    in RoseStacker's `config.yml` (key names depend on its version).
-  - Lower `entity-tracking-range` values in `spigot.yml` mean fewer mobs are sent at all, at the cost
-    of mobs appearing closer to the player.
-- **Joins.** The client's list of cached chunks (the terrain cache manifest) used to cost about
-  6.7 KB on every join regardless of cache size; solecraft.10 sizes it to the cache (about 1.8 KB for
-  the 956 chunks cached in the 11.23.02 test).
-- **Batching.** Offline replay of the same session estimates that inline frames, a 100 ms server
-  window and a 200 ms upload window, plus no bats and no RoseStacker tags for unseen mobs, take the
-  no-new-terrain traffic from about 1.55 KB/s to 0.97 KB/s of game data (about 2.8 to 1.2 KB/s
-  including TCP/IP headers).
+| Where | Setting | Value | Cost |
+|---|---|---|---|
+| `server.properties` | `view-distance` | `4` | Players see less far. |
+| `spigot.yml`, `world-settings.default.entity-tracking-range` | `animals`, `monsters`, `misc` | `48` | Mobs and dropped items appear only within 48 blocks. |
+| plugin `config.yml` | `transport.terrain-chunks-per-second` | `3` | Terrain arrives more slowly; applies to every player. |
+
+Measured on 2026-11-26 with plugin 1.14.0 and solecraft.28: three new maps, one desktop client on a
+4-core test machine shared with the server, walking 4.3 blocks/s into new terrain for 150 s, one run
+each. KB/s = download plus upload without network headers (about 0.3-0.5 KB/s more).
+
+| Map | Walking, 1.13.0 (view 5, range 96) | 1.14.0, same settings | 1.14.0, view 4, range 48 |
+|---|---|---|---|
+| cold ocean | 1.69 | 1.33 | 1.15 |
+| plains, forest, dripstone caves | 2.20 | 1.82 | 1.61 |
+| warm ocean | 1.41 | 1.09 | 1.01 |
+
+With the recommended settings: joining worst 10 s 5.7-10.0 KB/s, teleport worst 10 s 1.7-4.0 KB/s,
+reconnecting worst 10 s 5.3-6.7 KB/s, the first 30 s after stopping 0.4-0.7 KB/s. Without the chunk
+limit (cold ocean map): walking 1.35 KB/s, worst 10 s on join 8.3 KB/s.
+
+- **The 1 KB/s target** is met after stopping, and only just on the best map while walking.
+- **Distant terrain** can take up to 45 s to appear after a join or teleport
+  (`transport.near-terrain-first`); on the test machine it hit that limit after every teleport.
+- **The phone has not been measured.** The gain from prediction depends on it generating terrain fast
+  enough.
 
 ## Production checklist
 

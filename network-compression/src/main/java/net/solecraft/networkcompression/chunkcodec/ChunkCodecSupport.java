@@ -82,7 +82,7 @@ public final class ChunkCodecSupport {
     }
 
     /** Bump when generation order or region layout changes; both ends hash it into the capability. */
-    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-canonical-mixed/v9";
+    static final String BASELINE_GENERATOR = "1.21.11/staged-8x8-canonical-mixed/v11";
 
     /** Encodes against the parts of {@code baseline} named by {@code use}, verified; null when it cannot be coded. */
     public byte[] encodeWithBaseline(byte[] body, int minY, byte[] baseline, long use) {
@@ -94,27 +94,30 @@ public final class ChunkCodecSupport {
     /** The chunk body written in the one form both ends use; see {@link ChunkBodyCodec#canonical}. */
     public byte[] canonical(byte[] body) { return codec.canonical(body); }
 
-    /** Fixed part of a chunk fingerprint: two bytes over the light and a 24-bit mask of mixed sections. */
-    public static final int FINGERPRINT_HEAD = 5;
-    private static final int FINGERPRINT_SECTIONS = 24;
+    /** Fixed part of a chunk fingerprint: two bytes over the light, a 24-bit mask of mixed sections and one byte over the others. */
+    public static final int FINGERPRINT_HEAD = 6;
+    private static final int FINGERPRINT_SECTIONS = 24, SINGLES = 5;
 
     /**
      * What both ends compare before relying on a baseline chunk: two bytes over everything after the
-     * sections (mostly light), a mask of the sections holding more than one block state, and one byte over
-     * each of those. Sections of a single state, mostly sky, are assumed equal when both ends see them so;
-     * the content hash of the rebuilt chunk still covers them.
+     * sections (mostly light), a mask of the sections holding more than one block state, one byte over all
+     * sections of a single state together (mostly sky, but their biomes can differ too), and one byte over
+     * each mixed section.
      */
     public static byte[] fingerprint(byte[] baseline) {
         ChunkBodyCodec.Parsed parsed = ChunkBodyCodec.parse(baseline);
         byte[] out = new byte[FINGERPRINT_HEAD + FINGERPRINT_SECTIONS];
-        int tail = fold(baseline, parsed.tailStart, parsed.end), mask = 0, length = FINGERPRINT_HEAD;
+        int tail = fold(baseline, parsed.tailStart, parsed.end), mask = 0, length = FINGERPRINT_HEAD, singles = START;
         for (int i = 0; i < parsed.sections.size() && i < FINGERPRINT_SECTIONS; i++) {
             var section = parsed.sections.get(i);
-            if (section.block.bits == 0) continue;
+            if (section.block.bits == 0) {
+                singles = hash(singles, baseline, section.start, section.end);
+                continue;
+            }
             mask |= 1 << i;
-            int hash = fold(baseline, section.start, section.end);
-            out[length++] = (byte) (hash ^ (hash >>> 8));
+            out[length++] = (byte) fold(baseline, section.start, section.end);
         }
+        out[SINGLES] = (byte) mix(singles);
         out[0] = (byte) (tail >>> 8);
         out[1] = (byte) tail;
         out[2] = (byte) (mask >>> 16);
@@ -129,7 +132,7 @@ public final class ChunkCodecSupport {
         int a = FINGERPRINT_HEAD, b = FINGERPRINT_HEAD;
         for (int i = 0; i < FINGERPRINT_SECTIONS; i++) {
             boolean mine = mixed(ours, i), other = mixed(theirs, i);
-            if (mine == other && (!mine || ours[a] == theirs[b])) use |= 1L << i;
+            if (mine == other && (mine ? ours[a] == theirs[b] : ours[SINGLES] == theirs[SINGLES])) use |= 1L << i;
             if (mine) a++;
             if (other) b++;
         }
@@ -140,9 +143,23 @@ public final class ChunkCodecSupport {
         return (fingerprint[4 - section / 8] >>> (section % 8) & 1) != 0;
     }
 
-    private static int fold(byte[] bytes, int from, int to) {
-        int hash = 0x811c9dc5;
+    private static final int START = 0x811c9dc5;
+
+    /** Sixteen bits over a part of a body. */
+    private static int fold(byte[] bytes, int from, int to) { return mix(hash(START, bytes, from, to)); }
+
+    private static int hash(int hash, byte[] bytes, int from, int to) {
         for (int i = from; i < to; i++) hash = (hash ^ (bytes[i] & 0xff)) * 0x01000193;
+        return hash;
+    }
+
+    /**
+     * The final mixing matters: without it a single changed block went unnoticed in a one-byte check about
+     * one time in 25 instead of one in 256.
+     */
+    private static int mix(int hash) {
+        hash = (hash ^ (hash >>> 16)) * 0x85ebca6b;
+        hash = (hash ^ (hash >>> 13)) * 0xc2b2ae35;
         return (hash ^ (hash >>> 16)) & 0xffff;
     }
 

@@ -16,7 +16,7 @@ def read_index(source):
     text = source.read_text()
     paths = list(dict.fromkeys(re.findall(
         r'"([a-z_]+)"', text.split('VANILLA_PATHS = List.of(', 1)[1].split(');', 1)[0])))
-    payloads = sorted(re.findall(r'"(neb:[a-z_]+)"', text.split('PAYLOADS =', 1)[1].split('.sorted()', 1)[0]))
+    payloads = sorted(re.findall(r'"(neb:[a-z0-9_]+)"', text.split('PAYLOADS =', 1)[1].split('.sorted()', 1)[0]))
     if not paths or not payloads:
         raise ValueError('unsupported NEB index source')
     return paths, payloads
@@ -51,7 +51,8 @@ def packets(body, index, *, fields=False, direction=None):
             offset += size
         elif namespace == 3 and fields:
             marker, offset = varint(body, offset)
-            allowed = {0: 'neb:entity_sync_delta', 1: 'minecraft:keep_alive', 2: 'minecraft:client_tick_end'}
+            allowed = {0: 'neb:entity_sync_delta', 1: 'minecraft:keep_alive', 2: 'minecraft:client_tick_end',
+                       3: 'minecraft:move_player_compact'}  # any of the four movement packets in compact form
             if marker not in allowed or (direction == 'c2s' and marker == 0) or (direction == 's2c' and marker != 0):
                 raise ValueError('invalid field-codec marker/direction')
             kind = allowed[marker]
@@ -63,7 +64,7 @@ def packets(body, index, *, fields=False, direction=None):
         size, offset = varint(body, offset)
         if offset + size > len(body):
             raise ValueError('truncated packet body')
-        if namespace == 3 and ((marker == 0 and size < 2) or (marker == 1 and size != 8) or (marker == 2 and size != 0)):
+        if namespace == 3 and ((marker == 0 and size < 2) or (marker == 1 and size != 8) or (marker == 2 and size != 0) or (marker == 3 and size < 1)):
             raise ValueError('invalid field-codec frame size')
         offset += size
         yield kind, offset - start

@@ -47,6 +47,16 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String INLINE_CAPABILITY = "neb:inline_frames_v1";
     /** The client keeps the server's light arrays and decodes updates sent as differences (neb:light_delta). */
     public static final String LIGHT_DELTA_CAPABILITY = "neb:light_delta_v1";
+    /** The client writes its movement packets in the compact form of {@link MoveCodec}. */
+    public static final String MOVE_CAPABILITY = "neb:move_codec_v1";
+    /** The client stores every coded chunk it is sent, so it need not announce each one back. */
+    public static final String IMPLICIT_CACHE_CAPABILITY = "neb:implicit_cache_v1";
+    /** Later client abilities, decided at install time from the client's advertisement and config. */
+    public record Extras(boolean moveCodec, boolean implicitCache) {
+        public static final Extras NONE = new Extras(false, false);
+    }
+    /** Most chunk fingerprints kept for one client: more than the regions it holds cover. */
+    private static final int MAX_CLIENT_CHUNKS = 4096;
     /** Most chunks one connection may ask to have sent again because a light update could not be rebuilt. */
     private static final int MAX_LIGHT_REQUESTS = 512;
     public static final int IDENTIFIER_BYTES_SAVED = AGGREGATE.length() - COMPACT_AGGREGATE.length();
@@ -64,7 +74,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** Barriers that an inline-capable client receives inside the aggregate stream instead. */
     private static final Set<String> INLINE_INSTEAD_OF_BARRIER = Set.of("minecraft:keep_alive");
     private record Outbound(String type, byte[] body, ChannelPromise promise) {}
-    private record Reference(ServerLevel world, long hash) {}
+    /** A chunk sent in a form the client may fail to rebuild; {@code predicted} when coded against its own terrain. */
+    private record Reference(ServerLevel world, long hash, boolean predicted) {}
     private enum FullChunkReason {
         PRE_ACTIVATION, BUNDLE_PASSTHROUGH, WORLD_TRANSITION, NO_MANIFEST,
         HASH_NOT_ADVERTISED, HASH_SUPPRESSED, REFERENCE_LIMIT, INVALID_SNAPSHOT;
@@ -129,8 +140,20 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private net.solecraft.networkcompression.chunkcodec.LightState lightState;
     private long lightFrames, lightVanillaBytes, lightFrameBytes;
     private int lightRequests;
-    /** Regions the client holds, each with a fingerprint of every baseline chunk as the client generated it. */
-    private final java.util.Map<Long, byte[][]> readyRegions = new java.util.concurrent.ConcurrentHashMap<>();
+    /** The client's fingerprint of each baseline chunk it has reported; read by the server thread as well. */
+    private final java.util.Map<Long, byte[]> clientTerrain = new java.util.concurrent.ConcurrentHashMap<>();
+    /** Regions the client holds, and those it wants generated, most urgent first. */
+    private Set<Long> heldRegions = Set.of();
+    private volatile long[] wantedRegions = new long[0];
+    /** Positions whose predicted chunk the client could not rebuild: sent again without prediction. */
+    private final Set<Long> retryPlain = new HashSet<>();
+    private long rebuildFailures;
+    /** Chunks sent as cache references and in coded form; read by the server thread. */
+    private volatile long cachedSent, freshSent;
+    public long cachedChunks() { return cachedSent; }
+    public long freshChunks() { return freshSent; }
+    private MoveCodec moves;
+    private boolean implicitCache;
     private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, differingSections;
     public boolean baselineOffered() { return baselineOffered; }
     private long inlineFramesSent;
@@ -143,7 +166,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
      * of being added to the join manifest, so solecraft.10+ clients can send a manifest sized to
      * their cache without it filling up during long sessions.
      */
-    private final it.unimi.dsi.fastutil.longs.LongOpenHashSet announced = new it.unimi.dsi.fastutil.longs.LongOpenHashSet();
+    private final it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet announced = new it.unimi.dsi.fastutil.longs.LongLinkedOpenHashSet();
     static final int MAX_ANNOUNCED = 65_536;
     private ServerLevel world;
     private long window = System.nanoTime(), receivedBytes;
@@ -202,6 +225,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
                                              boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
                                              boolean chunkCodecCapable, boolean baselineCapable, boolean lightCapable) {
+        return install(listener, options, earlyCapable, compactCapable, fieldCapable, inlineCapable, chunkCodecCapable,
+            baselineCapable, lightCapable, Extras.NONE);
+    }
+    public static NebPaperConnection install(ServerGamePacketListenerImpl listener, Options options, boolean earlyCapable,
+                                             boolean compactCapable, boolean fieldCapable, boolean inlineCapable,
+                                             boolean chunkCodecCapable, boolean baselineCapable, boolean lightCapable,
+                                             Extras extras) {
         if (Boolean.getBoolean("solecraft.neb.disabled")) return null;
         NebPaperConnection handler = new NebPaperConnection(listener, listener.player.level(), options);
         handler.earlyCapable = earlyCapable;
@@ -211,6 +241,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.chunkCodec = inlineCapable && chunkCodecCapable;
         handler.baselineOffered = handler.chunkCodec && baselineCapable;
         if (inlineCapable && lightCapable) handler.lightState = new net.solecraft.networkcompression.chunkcodec.LightState();
+        if (handler.fieldsOffered && extras.moveCodec()) handler.moves = new MoveCodec();
+        handler.implicitCache = handler.chunkCodec && extras.implicitCache();
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -225,6 +257,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 String channels = String.join("\0", NebIndex.PAYLOADS);
                 if (compactCapable) channels += "\0" + COMPACT_AGGREGATE;
                 if (handler.baselineOffered) channels += "\0neb:baseline_ready";
+                // Listed here so the client knows it may use them.
+                if (handler.moves != null) channels += "\0" + MOVE_CAPABILITY;
+                if (handler.implicitCache) channels += "\0" + IMPLICIT_CACHE_CAPABILITY;
                 out.writeBytes(channels.getBytes(java.nio.charset.StandardCharsets.UTF_8));
             });
             handler.sendPayload(HELLO, out -> { out.writeVarInt(handler.fieldsOffered ? 3 : compactCapable ? 2 : 1); out.writeLong(handler.nonce); out.writeBoolean(false); out.writeUtf(handler.serverId, 128); });
@@ -261,12 +296,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
     public void beginWorldChange() {
         listener.connection.channel.eventLoop().execute(() -> {
-            transitioning = true; references.clear(); suppressed.clear();
+            transitioning = true; references.clear(); suppressed.clear(); retryPlain.clear();
         });
     }
     public void changeWorld(ServerLevel next) {
         listener.connection.channel.eventLoop().execute(() -> {
-            String previous = dimension(world); world = next; transitioning = false; references.clear(); suppressed.clear();
+            String previous = dimension(world); world = next; transitioning = false; references.clear(); suppressed.clear(); retryPlain.clear();
             networkLog("neb_world_change", true, out -> out.addProperty("from_dimension", previous));
         });
     }
@@ -548,11 +583,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
         final byte[] snapshot = chunkBody(packetBody);
         long hash = snapshotHash(snapshot);
-        if (suppressed.contains(hash)) return FullChunkReason.HASH_SUPPRESSED;
+        if (suppressed.contains(hash) || retryPlain.contains(((long) z << 32) | (x & 0xffffffffL))) return FullChunkReason.HASH_SUPPRESSED;
         if (!announced.contains(hash) && (bloom == null || !bloom.mightContain(hash))) return FullChunkReason.HASH_NOT_ADVERTISED;
         long position = ((long) z << 32) | (x & 0xffffffffL);
         if (references.size() >= 4096 && !references.containsKey(position)) return FullChunkReason.REFERENCE_LIMIT;
-        references.put(position, new Reference(world, hash));
+        references.put(position, new Reference(world, hash, false));
         if (inlineFrames) {
             // Same 16-byte body as the ordinary payload, decoded by the client's payload registry.
             inlineFramesSent++;
@@ -561,7 +596,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             flushPending();
             writePayloadDirect("neb:chunk_hash", out -> { out.writeInt(x); out.writeInt(z); out.writeLong(hash); }, promise, false);
         }
-        hits++; avoidedBytes += snapshot.length;
+        hits++; cachedSent++; avoidedBytes += snapshot.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_reference", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
@@ -593,25 +628,23 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
         final byte[] snapshot = chunkBody(packetBody);
         long hash = snapshotHash(snapshot);
-        if (suppressed.contains(hash)) return false;
         long position = ((long) z << 32) | (x & 0xffffffffL);
+        boolean retry = retryPlain.remove(position);
+        if (!retry && suppressed.contains(hash)) return false;
         if (references.size() >= 4096 && !references.containsKey(position)) return false;
         var support = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get();
         if (support == null) return false;
         int minY = world.getMinY();
         byte[] encoded = null;
         boolean usedBaseline = false;
-        var baselineWorld = baselineOffered && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
+        var baselineWorld = baselineOffered && !retry && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
             ? net.solecraft.networkcompression.baseline.BaselineWorld.get() : null;
-        byte[][] clientHashes = baselineWorld == null || baselineWorld.minY() != minY ? null
-            : readyRegions.get(net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
-                net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(x), net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(z)));
-        if (clientHashes != null) {
+        byte[] theirs = baselineWorld == null || baselineWorld.minY() != minY ? null : clientTerrain.get(position);
+        if (theirs != null) {
             var baseline = baselineWorld.chunk(x, z);
             if (baseline != null) {
                 // Only parts the client holds identically may be referred to; a wrong one forces a second, full send.
-                long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(),
-                    clientHashes[net.solecraft.networkcompression.baseline.BaselineWorld.slot(x, z)]);
+                long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(), theirs);
                 if (use != 0) {
                     try { encoded = support.encodeWithBaseline(snapshot, minY, baseline.body(), use); }
                     catch (RuntimeException failure) { encoded = null; }
@@ -631,15 +664,19 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(encoded.length + 32));
         byte[] bytes;
         try {
-            frame.writeInt(x); frame.writeInt(z); frame.writeLong(hash);
-            frame.writeVarInt((minY << 1) ^ (minY >> 31));
+            // Zigzag coordinates, half the content hash (the client checks the rebuilt body against it) and
+            // the minimum build height in sections.
+            frame.writeVarInt((x << 1) ^ (x >> 31)); frame.writeVarInt((z << 1) ^ (z >> 31));
+            frame.writeInt((int) (hash >>> 32));
+            frame.writeByte(minY >> 4);
             frame.writeBytes(encoded);
             bytes = new byte[frame.readableBytes()]; frame.readBytes(bytes);
         } finally { frame.release(); }
-        references.put(position, new Reference(world, hash)); // lets neb:chunk_request recover it
+        references.put(position, new Reference(world, hash, usedBaseline)); // lets neb:chunk_request recover it
+        if (implicitCache) remember(hash);
         inlineFramesSent++;
         enqueue("neb:chunk_v2", bytes, promise);
-        codecChunks++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
+        codecChunks++; freshSent++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_codec", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
@@ -651,7 +688,36 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (!baselineOffered) return;
         var baselineWorld = net.solecraft.networkcompression.baseline.BaselineWorld.get();
         if (baselineWorld == null) return;
-        sendPayload("neb:baseline_hello", out -> { out.writeLong(baselineWorld.seed()); out.writeBoolean(true); });
+        // The client needs the usual send distance: during a join or teleport the server sends less for a while.
+        int distance = Math.max(2, listener.player.level().getWorld().getSendViewDistance());
+        sendPayload("neb:baseline_hello", out -> {
+            out.writeLong(baselineWorld.seed()); out.writeBoolean(true); out.writeVarInt(distance);
+        });
+    }
+    private void remember(long hash) {
+        if (announced.add(hash) && announced.size() > MAX_ANNOUNCED) announced.removeFirstLong();
+    }
+    /** Regions this client wants generated, most urgent first. */
+    public long[] wantedRegions() { return wantedRegions; }
+    /** Whether the client has reported its own terrain for this chunk. */
+    public boolean hasClientTerrain(int chunkX, int chunkZ) { return clientTerrain.containsKey(((long) chunkZ << 32) | (chunkX & 0xffffffffL)); }
+    private void baselineReport(net.solecraft.networkcompression.chunkcodec.BaselineReport report) {
+        if (report.wanted() != null) {
+            wantedRegions = report.wanted();
+            var held = new HashSet<Long>();
+            for (long region : report.held()) held.add(region);
+            heldRegions = held;
+            clientTerrain.keySet().removeIf(chunk -> !held.contains(regionOfChunk((int) (long) chunk, (int) (chunk >> 32))));
+        }
+        for (var chunk : report.chunks()) {
+            long position = ((long) chunk.z() << 32) | (chunk.x() & 0xffffffffL);
+            if (heldRegions.contains(regionOfChunk(chunk.x(), chunk.z()))
+                && (clientTerrain.size() < MAX_CLIENT_CHUNKS || clientTerrain.containsKey(position))) clientTerrain.put(position, chunk.fingerprint());
+        }
+    }
+    private static long regionOfChunk(int chunkX, int chunkZ) {
+        return net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(
+            net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(chunkX), net.solecraft.networkcompression.baseline.BaselineWorld.regionOf(chunkZ));
     }
     public static long snapshotHash(byte[] bytes) {
         try { return ByteBuffer.wrap(MessageDigest.getInstance("SHA-256").digest(bytes)).getLong(); }
@@ -781,8 +847,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 int count = data.readVarInt();
                 if (count < 0 || count > 128 || data.readableBytes() != count * 8) throw new DecoderException("Invalid cache update batch");
                 for (int i = 0; i < count; i++) {
-                    long hash = data.readLong();
-                    if (announced.size() < MAX_ANNOUNCED) announced.add(hash);
+                    remember(data.readLong());
                 }
                 announcedHashes += count;
             } else if (enabled && (type.equals(AGGREGATE) || type.equals(COMPACT_AGGREGATE))) {
@@ -792,27 +857,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             } else if (type.equals(COMPACT_AGGREGATE)) {
                 throw new DecoderException("Compact aggregate before negotiation/ACK");
             } else if (enabled && baselineOffered && type.equals("neb:baseline_ready")) {
-                int count = data.readVarInt();
-                if (count < 0 || count > 64) throw new DecoderException("Invalid baseline report");
-                // Each report lists every region the client holds; fingerprints come only with a new one.
-                var held = new java.util.HashSet<Long>();
-                for (int i = 0; i < count; i++) {
-                    int rx = data.readInt(), rz = data.readInt();
-                    long key = net.solecraft.networkcompression.baseline.BaselineWorld.regionKey(rx, rz);
-                    held.add(key);
-                    if (data.readBoolean()) {
-                        byte[][] chunks = new byte[64][];
-                        for (int slot = 0; slot < 64; slot++) {
-                            int head = data.readerIndex();
-                            int mask = data.getUnsignedMedium(head + 2);
-                            chunks[slot] = new byte[net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.FINGERPRINT_HEAD + Integer.bitCount(mask)];
-                            data.readBytes(chunks[slot]);
-                        }
-                        readyRegions.put(key, chunks);
-                    }
-                }
-                requireEnd(data);
-                readyRegions.keySet().retainAll(held);
+                byte[] bytes = new byte[data.readableBytes()]; data.readBytes(bytes);
+                baselineReport(net.solecraft.networkcompression.chunkcodec.BaselineReport.read(bytes));
             } else if (enabled && lightState != null && type.equals("neb:light_request")) {
                 int x = data.readInt(), z = data.readInt(); requireEnd(data); resendForLight(x, z);
             } else if (enabled && type.equals("neb:chunk_request")) {
@@ -856,23 +902,36 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 if (++count > 512) throw new DecoderException("Too many NEB sub-packets");
                 String type;
                 int expectedSize = -1;
+                boolean movement = false;
                 if (raw.getUnsignedByte(raw.readerIndex()) == 3) {
                     if (!fieldsSelected) throw new DecoderException("Field frame without protocol 3 negotiation");
                     if (raw.readVarInt() != 3) throw new DecoderException("Invalid field frame namespace");
                     int kind = raw.readVarInt();
                     if (kind == 1) { type = "minecraft:keep_alive"; expectedSize = Long.BYTES; }
                     else if (kind == 2) { type = "minecraft:client_tick_end"; expectedSize = 0; }
+                    else if (kind == MoveCodec.FIELD_KIND && moves != null) { type = null; movement = true; }
                     else throw new DecoderException("Unsupported C2S field frame");
                 } else type = index.read(raw);
                 int size = raw.readVarInt();
                 if (size < 0 || size > raw.readableBytes()) throw new DecoderException("Truncated NEB sub-packet");
                 if (expectedSize >= 0 && size != expectedSize) throw new DecoderException("Invalid C2S field frame size");
+                ByteBuf content;
+                if (movement) {
+                    byte[] coded = new byte[size]; raw.readBytes(coded);
+                    MoveCodec.Move move = moves.decode(coded);
+                    type = "minecraft:" + (move.position() ? move.rotation() ? "move_player_pos_rot" : "move_player_pos"
+                        : move.rotation() ? "move_player_rot" : "move_player_status_only");
+                    content = Unpooled.wrappedBuffer(move.body());
+                    size = move.body().length;
+                } else {
+                    content = raw.readSlice(size);
+                }
                 if (type.startsWith("neb:")) throw new DecoderException("Nested NEB control message");
                 FriendlyByteBuf framed = new FriendlyByteBuf(Unpooled.buffer(size + 512));
                 try {
                     if (inboundIds.containsKey(type)) framed.writeVarInt(inboundIds.get(type));
                     else { framed.writeVarInt(inboundIds.get("minecraft:custom_payload")); framed.writeIdentifier(Identifier.parse(type)); }
-                    framed.writeBytes(raw, size);
+                    framed.writeBytes(content, size);
                     PacketDecoder<?> decoder = listener.connection.channel.pipeline().get(PacketDecoder.class);
                     if (decoder == null) throw new DecoderException("NEB inbound decoder unavailable");
                     Packet<?> packet = protocolInfo(decoder).codec().decode(framed);
@@ -893,8 +952,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             });
             return;
         }
-        suppressed.add(reference.hash());
-        while (suppressed.size() > 4096) suppressed.remove(suppressed.iterator().next());
+        announced.remove(reference.hash());
+        if (reference.predicted()) {
+            // Its own terrain did not match after all: the compact coding without it still works.
+            retryPlain.add(pos);
+            rebuildFailures++;
+        } else {
+            suppressed.add(reference.hash());
+            while (suppressed.size() > 4096) suppressed.remove(suppressed.iterator().next());
+        }
         misses++;
         publishTransport();
         networkLog("cache_recovery_scheduled", false, out -> {
@@ -906,7 +972,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             var chunk = reference.world().getChunkIfLoaded(x, z);
             if (chunk != null) {
                 listener.send(new ClientboundLevelChunkWithLightPacket(chunk, reference.world().getLightEngine(), null, null, true));
-                recoveryResult(x, z, "full_chunk_queued");
+                recoveryResult(x, z, "chunk_queued");
             } else recoveryResult(x, z, "skipped_chunk_unloaded");
         });
     }
@@ -995,7 +1061,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 + ", " + plainCodedChunks + " coded without it"
                 + (plainCodedChunks > 0 ? " (avg " + plainCodedBytes / plainCodedChunks + " B)" : "")
                 + ", " + differingSections + " sections differed on the client"
-                + ", client held " + readyRegions.size() + " regions at the end");
+                + ", " + rebuildFailures + " could not be rebuilt and were sent again"
+                + ", client held " + heldRegions.size() + " regions at the end");
         }
         closed = true; enabled = false;
         if (initialTerrainTimeout != null) initialTerrainTimeout.cancel(false);

@@ -19,11 +19,19 @@ import java.util.Map;
  * fall back to the ordinary packet when that returns {@code null}.
  */
 public final class ChunkBodyCodec {
-    public static final int FORMAT = 4;
+    public static final int FORMAT = 5;
     /** Stream marker for chunks coded as differences from a baseline chunk body (the client's own world generation). */
-    public static final int BASELINE_FORMAT = 6;
+    public static final int BASELINE_FORMAT = 7;
     /**
-     * Which parts of the baseline body a format-6 stream relies on: bit {@code i} for the blocks and biomes
+     * The first byte of a stream holds the format in its low four bits; these flags above it spare a few bytes
+     * on every chunk: the light may be taken from the baseline, every section may, and the heightmaps are the
+     * usual three computed from the blocks.
+     */
+    private static final int FORMAT_BITS = 15, LIGHT_TRUSTED = 16, ALL_TRUSTED = 32, USUAL_HEIGHTMAPS = 64;
+    /** World surface, motion blocking and motion blocking without leaves: the heightmaps a client receives. */
+    private static final int[] USUAL_TYPES = {1, 4, 5};
+    /**
+     * Which parts of the baseline body a baseline stream relies on: bit {@code i} for the blocks and biomes
      * of section {@code i}, and {@link #USE_LIGHT} for everything after the sections.
      */
     public static final long USE_LIGHT = 1L << 63, USE_ALL_SECTIONS = ~USE_LIGHT;
@@ -667,18 +675,23 @@ public final class ChunkBodyCodec {
         Out raw = new Out();
         RangeEncoder coder = new RangeEncoder();
         State state = new State();
-        raw.u8(base != null ? BASELINE_FORMAT : FORMAT);
-        if (base != null) {
-            raw.u8((use & USE_LIGHT) != 0 ? 1 : 0);
-            // Sections the decoder must not use: usually none, so this is one byte.
-            raw.varlong(~use & ((1L << Math.min(parsed.sections.size(), 62)) - 1));
-        }
         boolean recomputed = heightmapsFollow(parsed, minY);
-        raw.u8(recomputed ? 1 : 0);
-        if (recomputed) {
-            raw.varint(parsed.hmCount);
-            for (int type : parsed.hmTypes) raw.varint(type);
-        } else raw.bytes(body, parsed.hmStart, parsed.hmEnd - parsed.hmStart);
+        boolean usual = recomputed && Arrays.equals(parsed.hmTypes, USUAL_TYPES);
+        // Sections the decoder must not use.
+        long unusable = base == null ? 0 : ~use & ((1L << Math.min(parsed.sections.size(), 62)) - 1);
+        int head = base != null ? BASELINE_FORMAT : FORMAT;
+        if (base != null && (use & USE_LIGHT) != 0) head |= LIGHT_TRUSTED;
+        if (base != null && unusable == 0) head |= ALL_TRUSTED;
+        if (usual) head |= USUAL_HEIGHTMAPS;
+        raw.u8(head);
+        if (base != null && unusable != 0) raw.varlong(unusable);
+        if (!usual) {
+            raw.u8(recomputed ? 1 : 0);
+            if (recomputed) {
+                raw.varint(parsed.hmCount);
+                for (int type : parsed.hmTypes) raw.varint(type);
+            } else raw.bytes(body, parsed.hmStart, parsed.hmEnd - parsed.hmStart);
+        }
         raw.varint(parsed.sections.size());
         int previousSame = 1;
         for (int index = 0; index < parsed.sections.size(); index++) {
@@ -1004,7 +1017,7 @@ public final class ChunkBodyCodec {
     public static boolean usesBaseline(byte[] encoded) {
         Reader head = new Reader(encoded, 0, encoded.length);
         head.varint();
-        return head.u8() == BASELINE_FORMAT;
+        return (head.u8() & FORMAT_BITS) == BASELINE_FORMAT;
     }
 
     public byte[] decode(byte[] encoded, int minY, byte[] baseline) {
@@ -1015,21 +1028,24 @@ public final class ChunkBodyCodec {
         Reader raw = new Reader(encoded, rawStart, rawStart + rawLength);
         RangeDecoder coder = new RangeDecoder(encoded, rawStart + rawLength, encoded.length);
         State state = new State();
-        int format = raw.u8();
+        int flags = raw.u8(), format = flags & FORMAT_BITS;
         Base base = null;
         long use = 0;
         if (format == BASELINE_FORMAT) {
             if (baseline == null) throw new IllegalArgumentException("baseline needed");
-            boolean light = raw.u8() != 0;
-            use = ~raw.varlong() & USE_ALL_SECTIONS;
-            if (light) use |= USE_LIGHT;
+            use = ~((flags & ALL_TRUSTED) != 0 ? 0 : raw.varlong()) & USE_ALL_SECTIONS;
+            if ((flags & LIGHT_TRUSTED) != 0) use |= USE_LIGHT;
             base = new Base(baseline);
-        } else if (format != FORMAT) throw new IllegalArgumentException("format");
-        boolean recomputed = raw.u8() == 1;
+        } else if (format != FORMAT || (flags & (LIGHT_TRUSTED | ALL_TRUSTED)) != 0) throw new IllegalArgumentException("format");
+        boolean usual = (flags & USUAL_HEIGHTMAPS) != 0;
+        boolean recomputed = usual || raw.u8() == 1;
         int hmCount = 0;
         int[] hmTypes = null;
         int hmFrom = 0, hmLength = 0;
-        if (recomputed) {
+        if (usual) {
+            hmCount = USUAL_TYPES.length;
+            hmTypes = USUAL_TYPES;
+        } else if (recomputed) {
             hmCount = raw.varint();
             if (hmCount < 0 || hmCount > 8) throw new IllegalArgumentException("heightmaps");
             hmTypes = new int[hmCount];

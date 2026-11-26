@@ -10,8 +10,9 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              int initialTerrainWaitMillis, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames, boolean chunkCodec,
                              boolean consoleEnabled, int consoleIntervalSeconds, long consoleQuietBelowBytesPerSecond,
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
-                             boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes) {
-    public static final int CONFIG_VERSION = 4;
+                             boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
+                             boolean compactMovement, boolean nearTerrainFirst) {
+    public static final int CONFIG_VERSION = 5;
     /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
     public static final int RECOMMENDED_BATCH_WAIT_MS = 100;
     /** Deprecated JVM switch from 1.0.x; still honoured so old launch scripts keep recording. */
@@ -37,7 +38,9 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             config.getBoolean("debug.chunk-details", false),
             config.getBoolean("debug.packet-recording", false) || Boolean.getBoolean(LEGACY_RECORDING_PROPERTY),
             clamp(config.getInt("debug.packet-recording-limit-mb", 64), 1, 4096) * MB,
-            clamp(config.getInt("debug.max-file-size-mb", 64), 1, 1024) * MB);
+            clamp(config.getInt("debug.max-file-size-mb", 64), 1, 1024) * MB,
+            config.getBoolean("transport.compact-movement", true),
+            config.getBoolean("transport.near-terrain-first", true));
     }
 
     /** True for files written by plugin 1.0.x, which had no {@code config-version}. */
