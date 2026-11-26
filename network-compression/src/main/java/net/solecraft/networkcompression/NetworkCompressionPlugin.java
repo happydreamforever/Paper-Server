@@ -222,7 +222,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             && player.getListeningPluginChannels().contains(codecSupport.baselineCapability());
         NebPaperConnection installed = NebPaperConnection.install(listener, options, earlyCapable, compactCapable,
             fieldCapable, inlineCapable, chunkCodecCapable, baselineCapable,
-            inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_REUSE_CAPABILITY));
+            inlineCapable && player.getListeningPluginChannels().contains(NebPaperConnection.LIGHT_DELTA_CAPABILITY));
         if (installed != null) connections.put(player.getUniqueId(), installed);
     }
 

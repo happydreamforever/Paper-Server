@@ -45,8 +45,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
      * stop costing one network frame (and TCP packet) each. Offered by solecraft.10 and later.
      */
     public static final String INLINE_CAPABILITY = "neb:inline_frames_v1";
-    /** The client keeps the server's light arrays and restores the ones a neb:light frame leaves out. */
-    public static final String LIGHT_REUSE_CAPABILITY = "neb:light_reuse_v1";
+    /** The client keeps the server's light arrays and decodes updates sent as differences (neb:light_delta). */
+    public static final String LIGHT_DELTA_CAPABILITY = "neb:light_delta_v1";
+    /** Most chunks one connection may ask to have sent again because a light update could not be rebuilt. */
+    private static final int MAX_LIGHT_REQUESTS = 512;
     public static final int IDENTIFIER_BYTES_SAVED = AGGREGATE.length() - COMPACT_AGGREGATE.length();
     public static final String HELLO = "neb:paper_handshake";
     public static final String EARLY_CAPABILITY = "neb:early_transport_v1";
@@ -123,9 +125,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private long codecChunks, codecOriginalBytes, codecEncodedBytes;
     /** The client also generates the baseline world; regions it reports ready may be coded against it. */
     private boolean baselineOffered;
-    /** What light this client holds; null when it cannot restore left-out arrays. */
-    private net.solecraft.networkcompression.chunkcodec.LightReuse lightReuse;
-    private long lightFrames, lightBytesLeftOut;
+    /** What light this client holds; null when it cannot decode light differences. */
+    private net.solecraft.networkcompression.chunkcodec.LightState lightState;
+    private long lightFrames, lightVanillaBytes, lightFrameBytes;
+    private int lightRequests;
     /** Regions the client holds, each with a fingerprint of every baseline chunk as the client generated it. */
     private final java.util.Map<Long, byte[][]> readyRegions = new java.util.concurrent.ConcurrentHashMap<>();
     private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, differingSections;
@@ -207,7 +210,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.inlineFrames = inlineCapable;
         handler.chunkCodec = inlineCapable && chunkCodecCapable;
         handler.baselineOffered = handler.chunkCodec && baselineCapable;
-        if (inlineCapable && lightCapable) handler.lightReuse = new net.solecraft.networkcompression.chunkcodec.LightReuse();
+        if (inlineCapable && lightCapable) handler.lightState = new net.solecraft.networkcompression.chunkcodec.LightState();
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -323,12 +326,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 flushPending();
                 ctx.write(message, promise);
                 // This chunk reached the client without being recorded.
-                if (lightReuse != null) lightReuse.clear();
+                if (lightState != null) lightState.clear();
                 return;
             }
         }
         // Every packet from here on reaches the client, so this is where its light is remembered.
-        byte[] reusedLight = lightReuse == null || type == null ? null : followLight(type, copy);
+        byte[] lightFrame = lightState == null || type == null ? null : followLight(type, copy);
         if ("minecraft:bundle_delimiter".equals(type)) {
             // Delimiters are pipeline structure, never gameplay packets. Aggregating
             // only the members would defer their replay until after the vanilla
@@ -379,16 +382,18 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             recordFullChunk(reason, copy);
             if (chunkCodec && !passingBundle && encodeChunk(copy, promise)) { source.release(); return; }
         }
-        if (reusedLight != null) {
+        if (lightFrame != null) {
             lightFrames++;
-            enqueue("neb:light", reusedLight, promise);
+            lightVanillaBytes += copy.readableBytes();
+            lightFrameBytes += lightFrame.length;
+            enqueue("neb:light_delta", lightFrame, promise);
             source.release();
             return;
         }
         enqueue(ctx, type, copy, source, promise);
     }
 
-    /** Keeps track of the client's light and, for a light update, returns the shorter neb:light frame if there is one. */
+    /** Keeps track of the client's light and, for a light update, returns the neb:light_delta frame that replaces it. */
     private byte[] followLight(String type, ByteBuf packetBody) {
         int start = packetBody.readerIndex(), length = packetBody.readableBytes();
         switch (type) {
@@ -397,28 +402,47 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     int x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
                     byte[] body = new byte[length - 8];
                     packetBody.getBytes(start + 8, body);
-                    lightReuse.chunk(((long) z << 32) | (x & 0xffffffffL), body);
+                    lightState.chunk(((long) z << 32) | (x & 0xffffffffL), body);
                 }
             }
-            case "minecraft:forget_level_chunk" -> { if (length == 8) lightReuse.forget(packetBody.getLong(start)); }
-            case "minecraft:respawn", "minecraft:start_configuration", "minecraft:login" -> lightReuse.clear();
+            case "minecraft:forget_level_chunk" -> { if (length == 8) lightState.forget(packetBody.getLong(start)); }
+            case "minecraft:respawn", "minecraft:start_configuration", "minecraft:login" -> lightState.clear();
             case "minecraft:light_update" -> {
                 FriendlyByteBuf in = new FriendlyByteBuf(packetBody.duplicate());
-                int x = in.readVarInt(), z = in.readVarInt(), header = in.readerIndex() - start;
+                int x = in.readVarInt(), z = in.readVarInt();
                 byte[] data = new byte[in.readableBytes()];
                 in.readBytes(data);
-                byte[] shorter = lightReuse.update(((long) z << 32) | (x & 0xffffffffL), data);
-                if (shorter != null) {
-                    byte[] frame = new byte[header + shorter.length];
-                    packetBody.getBytes(start, frame, 0, header);
-                    System.arraycopy(shorter, 0, frame, header, shorter.length);
-                    lightBytesLeftOut += data.length - shorter.length;
-                    return frame;
+                byte[] coded = lightState.update(((long) z << 32) | (x & 0xffffffffL), data);
+                if (coded != null) {
+                    FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(coded.length + 10));
+                    try {
+                        // Zigzag: negative chunk coordinates would otherwise take five bytes each.
+                        frame.writeVarInt((x << 1) ^ (x >> 31));
+                        frame.writeVarInt((z << 1) ^ (z >> 31));
+                        frame.writeBytes(coded);
+                        byte[] out = new byte[frame.readableBytes()];
+                        frame.readBytes(out);
+                        return out;
+                    } finally { frame.release(); }
                 }
             }
             default -> { }
         }
         return null;
+    }
+
+    /** The client could not rebuild a light update: forget what it holds for that chunk and send the chunk again. */
+    private void resendForLight(int x, int z) {
+        if (++lightRequests > MAX_LIGHT_REQUESTS) return;
+        long position = ((long) z << 32) | (x & 0xffffffffL);
+        lightState.forget(position);
+        console("light update for chunk " + x + "," + z + " could not be rebuilt by the client; sending the chunk again");
+        var world = listener.player.level();
+        world.getServer().execute(() -> {
+            if (listener.player.level() != world || !io.papermc.paper.FeatureHooks.isChunkSent(listener.player, position)) return;
+            var chunk = world.getChunkIfLoaded(x, z);
+            if (chunk != null) listener.send(new ClientboundLevelChunkWithLightPacket(chunk, world.getLightEngine(), null, null, true));
+        });
     }
     /** Moves one encoded packet body into the next aggregate and releases the encoded original. */
     private void enqueue(ChannelHandlerContext ctx, String type, ByteBuf body, ByteBuf source, ChannelPromise promise) {
@@ -789,6 +813,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 }
                 requireEnd(data);
                 readyRegions.keySet().retainAll(held);
+            } else if (enabled && lightState != null && type.equals("neb:light_request")) {
+                int x = data.readInt(), z = data.readInt(); requireEnd(data); resendForLight(x, z);
             } else if (enabled && type.equals("neb:chunk_request")) {
                 if (++requests > 256) throw new DecoderException("NEB cache miss budget exceeded");
                 int x = data.readInt(), z = data.readInt(); requireEnd(data); recover(x, z);
@@ -961,7 +987,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private void cleanup() {
         if (closed) return;
         logSummary("neb_closed");
-        if (lightReuse != null) console("light: " + lightFrames + " updates shortened, " + lightBytesLeftOut / 1000 + " KB of unchanged arrays left out");
+        if (lightState != null) console("light: " + lightFrames + " updates sent as differences, " + lightVanillaBytes / 1000 + " KB as "
+            + lightFrameBytes / 1000 + " KB before stream compression" + (lightRequests > 0 ? ", " + lightRequests + " chunks resent" : ""));
         if (baselineOffered) {
             console("baseline: " + baselineChunks + " chunks coded against the client's own terrain"
                 + (baselineChunks > 0 ? " (avg " + baselineEncodedBytes / baselineChunks + " B)" : "")
