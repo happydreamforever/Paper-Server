@@ -154,39 +154,6 @@ final class LightModel {
         }
     }
 
-    /** As {@link #encode}, with one adaptive "differs from the baseline" bit before each nibble. */
-    static void encodeAgainst(Prior prior, RangeEncoder coder, int kind, int[] n, int[] air, int[] base, ChunkBodyCodec.Bit[] miss) {
-        int missed = 0;
-        for (int step = 0; step < NIBBLES; step++) {
-            int at = order(step);
-            boolean differs = n[at] != base[at];
-            miss[missed].write(coder, differs);
-            missed = differs ? 1 : 0;
-            if (differs) {
-                int[] cum = prior.lightCum(kind, air[at], above(n, at), west(n, at), north(n, at));
-                coder.encode(cum[n[at]], cum[n[at] + 1] - cum[n[at]], 65536);
-            }
-        }
-    }
-
-    static int[] decodeAgainst(Prior prior, RangeDecoder coder, int kind, int[] air, int[] base, ChunkBodyCodec.Bit[] miss) {
-        int[] n = new int[NIBBLES];
-        int missed = 0;
-        for (int step = 0; step < NIBBLES; step++) {
-            int at = order(step);
-            boolean differs = miss[missed].read(coder);
-            missed = differs ? 1 : 0;
-            if (differs) {
-                int[] cum = prior.lightCum(kind, air[at], above(n, at), west(n, at), north(n, at));
-                int target = coder.target(65536), s = 0;
-                while (s < 15 && cum[s + 1] <= target) s++;
-                coder.update(cum[s], cum[s + 1] - cum[s]);
-                n[at] = s;
-            } else n[at] = base[at];
-        }
-        return n;
-    }
-
     static int[] decode(Prior prior, RangeDecoder coder, int kind, int[] air) {
         int[] n = new int[NIBBLES];
         for (int step = 0; step < NIBBLES; step++) {

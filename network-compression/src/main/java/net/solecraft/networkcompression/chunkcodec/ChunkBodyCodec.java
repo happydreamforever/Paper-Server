@@ -421,9 +421,11 @@ public final class ChunkBodyCodec {
         int prevTopId = -1;
         int[] prevSet = new int[0];
         int[] below;                // top layer of the previous section; null before the first
-        // baseline hit/miss statistics, by whether the previous cell missed: misses seen, cells seen
-        final int[] baseMiss = {1, 1}, baseSeen = {2000, 4};
-        final Bit[] sectionSame = bits(2), lightSame = bits(4), lightMiss = bits(4), flags = bits(8);
+        /** Chances that a cell differs from the baseline, by its context; see {@link #differChance}. */
+        final Bit[] cellDiffers = new Bit[64];
+        /** Codes light arrays as the cells that differ from the baseline's. */
+        final LightFrame.Model lightCells = new LightFrame.Model();
+        final Bit[] sectionSame = bits(2), lightSame = bits(4), flags = bits(8);
         final Map<Long, Adaptive> adaptive = new HashMap<>();
     }
 
@@ -432,6 +434,8 @@ public final class ChunkBodyCodec {
     /** An adaptive binary probability. */
     static final class Bit {
         private int one = 32768, rate = 1;
+        Bit() {}
+        Bit(int one, int rate) { this.one = one; this.rate = rate; }
         void write(RangeEncoder coder, boolean value) {
             if (value) coder.encode(65536 - one, one, 65536); else coder.encode(0, 65536 - one, 65536);
             update(value);
@@ -860,13 +864,17 @@ public final class ChunkBodyCodec {
 
     private static int clamp(int p) { return Math.max(16, Math.min(65520, p)); }
 
-    private static int missProbability(State state, int ctx) {
-        return clamp((int) ((long) state.baseMiss[ctx] * 65536 / state.baseSeen[ctx]));
-    }
-
-    private static void baselineSeen(State state, int ctx, boolean miss) {
-        if (++state.baseSeen[ctx] >= 1 << 20) { state.baseSeen[ctx] >>= 1; state.baseMiss[ctx] >>= 1; if (state.baseMiss[ctx] == 0) state.baseMiss[ctx] = 1; }
-        if (miss) state.baseMiss[ctx]++;
+    /**
+     * The chance that a cell differs from the baseline, by which of the cells already coded around it do and
+     * whether the baseline has air there: differences come in clumps, such as the edge of a tree.
+     */
+    private Bit differChance(State state, boolean[] differs, int i, int baseId) {
+        int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
+        int context = (y > 0 && differs[i - 256] ? 1 : 0) | (x > 0 && differs[i - 1] ? 2 : 0) | (z > 0 && differs[i - 16] ? 4 : 0)
+            | (x > 1 && differs[i - 2] ? 8 : 0) | (z > 0 && x < 15 && differs[i - 15] ? 16 : 0) | (info.isAir(baseId) ? 32 : 0);
+        Bit chance = state.cellDiffers[context];
+        if (chance == null) state.cellDiffers[context] = chance = (context & 31) == 0 ? new Bit(120, 4) : new Bit(24000, 3);
+        return chance;
     }
 
     private void encodeCells(RangeEncoder coder, int[] cells, State state, int sectionIndex, int minY, int[] base) {
@@ -874,29 +882,29 @@ public final class ChunkBodyCodec {
         int m = set.length;
         if (m <= 1) return;
         Map<Long, Freqs> memo = new HashMap<>();
-        int missed = 0;
+        boolean[] differs = base == null ? null : new boolean[CELLS];
         for (int i = 0; i < CELLS; i++) {
             int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
             int below = y > 0 ? cells[i - 256] : state.below != null ? state.below[i] : -1;
             int west = x > 0 ? cells[i - 1] : -2, north = z > 0 ? cells[i - 16] : -3;
             int yc = yClass(minY + sectionIndex * 16 + y, minY);
             long key = key3(yc, below, west, north);
-            boolean predicted = base != null && Arrays.binarySearch(set, base[i]) >= 0;
+            // Where the baseline's value sits in this section's set, or negative when it cannot be the value.
+            int expected = base == null ? -1 : Arrays.binarySearch(set, base[i]);
             boolean hit = false;
-            if (predicted) {
-                int miss = missProbability(state, missed);
+            if (expected >= 0) {
                 hit = cells[i] == base[i];
-                if (hit) coder.encode(0, 65536 - miss, 65536); else coder.encode(65536 - miss, miss, 65536);
-                baselineSeen(state, missed, !hit);
-                missed = hit ? 0 : 1;
+                differChance(state, differs, i, base[i]).write(coder, !hit);
             }
             if (!hit) {
                 Freqs table = memo.get(key);
                 if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
                 table = blend(table, set, state.adaptive.get(key));
                 int symbol = Arrays.binarySearch(set, cells[i]);
-                coder.encode(table.cum[symbol], table.f[symbol], table.total);
+                if (expected < 0) coder.encode(table.cum[symbol], table.f[symbol], table.total);
+                else coder.encode(table.cum[symbol] - (symbol > expected ? table.f[expected] : 0), table.f[symbol], table.total - table.f[expected]);
             }
+            if (differs != null) differs[i] = cells[i] != base[i];
             state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
         }
     }
@@ -906,34 +914,43 @@ public final class ChunkBodyCodec {
         int[] cells = new int[CELLS];
         if (m == 1) { Arrays.fill(cells, set[0]); return cells; }
         Map<Long, Freqs> memo = new HashMap<>();
-        int missed = 0;
+        boolean[] differs = base == null ? null : new boolean[CELLS];
         for (int i = 0; i < CELLS; i++) {
             int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
             int below = y > 0 ? cells[i - 256] : state.below != null ? state.below[i] : -1;
             int west = x > 0 ? cells[i - 1] : -2, north = z > 0 ? cells[i - 16] : -3;
             int yc = yClass(minY + sectionIndex * 16 + y, minY);
             long key = key3(yc, below, west, north);
-            boolean predicted = base != null && Arrays.binarySearch(set, base[i]) >= 0;
-            boolean hit = false;
-            if (predicted) {
-                int miss = missProbability(state, missed);
-                int target = coder.target(65536);
-                hit = target < 65536 - miss;
-                if (hit) coder.update(0, 65536 - miss); else coder.update(65536 - miss, miss);
-                baselineSeen(state, missed, !hit);
-                missed = hit ? 0 : 1;
-            }
+            int expected = base == null ? -1 : Arrays.binarySearch(set, base[i]);
+            boolean hit = expected >= 0 && !differChance(state, differs, i, base[i]).read(coder);
             if (hit) cells[i] = base[i];
             else {
                 Freqs table = memo.get(key);
                 if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
                 table = blend(table, set, state.adaptive.get(key));
-                int target = coder.target(table.total);
-                int symbol = 0;
-                while (symbol < m - 1 && table.cum[symbol + 1] <= target) symbol++;
-                coder.update(table.cum[symbol], table.f[symbol]);
-                cells[i] = set[symbol];
+                if (expected < 0) {
+                    int target = coder.target(table.total);
+                    int symbol = 0;
+                    while (symbol < m - 1 && table.cum[symbol + 1] <= target) symbol++;
+                    coder.update(table.cum[symbol], table.f[symbol]);
+                    cells[i] = set[symbol];
+                } else {
+                    // The baseline's value is left out of the choice.
+                    int target = coder.target(table.total - table.f[expected]);
+                    int last = expected == m - 1 ? m - 2 : m - 1;
+                    int symbol = 0, cumulative = 0;
+                    while (true) {
+                        if (symbol != expected) {
+                            if (symbol == last || cumulative + table.f[symbol] > target) break;
+                            cumulative += table.f[symbol];
+                        }
+                        symbol++;
+                    }
+                    coder.update(cumulative, table.f[symbol]);
+                    cells[i] = set[symbol];
+                }
             }
+            if (differs != null) differs[i] = cells[i] != base[i];
             state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
         }
         return cells;
@@ -1146,10 +1163,10 @@ public final class ChunkBodyCodec {
                     previousSame = identical ? 1 : 0;
                     if (identical) continue;
                 }
-                int[] n = LightModel.unpack(body, at);
-                int[] air = lightAir(cellsBySection, bit, cache);
-                if (known >= 0) LightModel.encodeAgainst(prior, coder, kind, n, air, LightModel.unpack(lit.body, known), state.lightMiss);
-                else LightModel.encode(prior, coder, kind, n, air);
+                if (known >= 0) {
+                    state.lightCells.writeArray(coder, kind, Arrays.copyOfRange(body, at, at + LightModel.ARRAY_BYTES),
+                        Arrays.copyOfRange(lit.body, known, known + LightModel.ARRAY_BYTES));
+                } else LightModel.encode(prior, coder, kind, LightModel.unpack(body, at), lightAir(cellsBySection, bit, cache));
             }
         }
     }
@@ -1178,10 +1195,10 @@ public final class ChunkBodyCodec {
                     previousSame = identical ? 1 : 0;
                     if (identical) { out.bytes(lit.body, known, LightModel.ARRAY_BYTES); continue; }
                 }
-                int[] air = lightAir(cellsBySection, bit, cache);
-                int[] n = known >= 0 ? LightModel.decodeAgainst(prior, coder, kind, air, LightModel.unpack(lit.body, known), state.lightMiss)
-                    : LightModel.decode(prior, coder, kind, air);
-                LightModel.pack(n, out);
+                if (known >= 0) {
+                    out.bytes(state.lightCells.readArray(coder, kind, Arrays.copyOfRange(lit.body, known, known + LightModel.ARRAY_BYTES)),
+                        0, LightModel.ARRAY_BYTES);
+                } else LightModel.pack(LightModel.decode(prior, coder, kind, lightAir(cellsBySection, bit, cache)), out);
             }
         }
     }

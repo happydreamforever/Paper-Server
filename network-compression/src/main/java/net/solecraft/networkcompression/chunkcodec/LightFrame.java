@@ -180,7 +180,7 @@ public final class LightFrame {
     }
 
     /** All probabilities of one frame; encoder and decoder build the same one and update it alike. */
-    private static final class Model {
+    static final class Model {
         private final Chance[] maskUsed = {new Chance(40000, 3), new Chance(30000, 3), new Chance(16000, 3), new Chance(16000, 3)};
         /** A mask bit is set, after a clear and after a set bit. */
         private final Chance[] maskBit = {new Chance(5000, 5), new Chance(40000, 5)};
