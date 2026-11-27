@@ -338,6 +338,26 @@ The client figures of 1.17.0 are from a run after a last fix to the hidden world
 123-142%); with waits off, 1.16.0 used 106% in the same kind of run. Peak memory: server 1.7-2.4 GB,
 client 1.8-2.0 GB.
 
+Plugin 1.18.0 ([surface first](#surface-first)), measured on 2026-11-27 the same way; same client.
+
+| Worst 10 s, KB/s (1.17.0 to 1.18.0) | Join | Teleport into new terrain |
+|---|---|---|
+| A, normal map / pre-generated | 21.0 to 8.0 / 23.3 to 10.1 | 17.9 to 5.9 / 17.9 to 6.6 |
+| B, normal map / pre-generated | 29.0 to 14.1 / 31.8 to 19.0 | 23.6 to 9.8 / 24.7 to 12.5 |
+| C, normal map / pre-generated | 39.8 to 17.7 / 42.6 to 21.4 | 18.8 to 7.0 / 18.9 to 8.0 |
+
+| Walking, average / worst 60 s | A | B | C |
+|---|---|---|---|
+| 1.18.0, normal map | 0.87 / 1.03 | 1.15 / 1.44 | 0.80 / 0.98 |
+| 1.18.0, pre-generated map | 0.75 / 0.91 | 0.78 / 0.89 | 0.62 / 0.79 |
+
+| Time until 81 chunks arrived (s), A / B / C | Join | Teleport |
+|---|---|---|
+| 1.18.0, normal map | 6.2 / 7.6 / 7.7 | 8.8 / 9.6 / 7.2 |
+| 1.18.0, pre-generated map | 3.8 / 4.0 / 3.7 | 1.6 / 2.1 / 1.5 |
+
+Joining plus teleporting used 18-39% less data in total.
+
 ## Server load of terrain prediction
 
 From 1.17.0 each region is generated once, kept on disk (`transport.prediction-store`) and read in tens of
