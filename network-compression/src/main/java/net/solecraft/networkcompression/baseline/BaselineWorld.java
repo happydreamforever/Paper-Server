@@ -68,6 +68,7 @@ public final class BaselineWorld {
     private final Plugin plugin;
     private final Logger log;
     private final long seed;
+    private final boolean structures;
     private final World world;
     private final ServerLevel level;
     private final int minSection;
@@ -78,7 +79,7 @@ public final class BaselineWorld {
     private final Set<Long> queued = new HashSet<>();
     private final Set<Long> loading = new HashSet<>();
     /** Regions to be generated for pre-generation, in the order asked, after everything players wait for. */
-    private final Map<Long, CompletableFuture<List<Saved>>> exports = new LinkedHashMap<>();
+    private final Map<Long, Export> exports = new LinkedHashMap<>();
     private boolean running;
     private int kept = MIN_KEPT;
     private boolean unclearedLogged;
@@ -106,6 +107,11 @@ public final class BaselineWorld {
     /** One chunk of a generated region as it can be saved into another world of the same seed. */
     record Saved(int x, int z, SerializableChunkData chunk, CompoundTag entities) {}
 
+    /** A generated region's chunks, and the parts of its trees that lie outside it. */
+    record Exported(List<Saved> chunks, List<TreeJoin.Placed> trees) {}
+
+    private record Export(TreeJoin join, CompletableFuture<Exported> result) {}
+
     /** Drops the world without saving: its chunks are throwaway and saving them delays server stop. */
     public static void shutdown() {
         BaselineWorld current = instance;
@@ -129,7 +135,7 @@ public final class BaselineWorld {
             .type(org.bukkit.WorldType.NORMAL).generateStructures(structures).createWorld();
         if (world == null) throw new IllegalStateException("Could not create the baseline world");
         world.setAutoSave(false);
-        BaselineWorld created = new BaselineWorld(plugin, seed, world, openStore(plugin, seed, structures, storeBytes));
+        BaselineWorld created = new BaselineWorld(plugin, seed, structures, world, openStore(plugin, seed, structures, storeBytes));
         instance = created;
         // Creating a world loads chunks around its spawn; no region may start from those.
         synchronized (created) { created.running = true; }
@@ -180,8 +186,9 @@ public final class BaselineWorld {
         }
     }
 
-    private BaselineWorld(Plugin plugin, long seed, World world, PredictionStore store) {
+    private BaselineWorld(Plugin plugin, long seed, boolean structures, World world, PredictionStore store) {
         this.plugin = plugin; this.log = plugin.getLogger(); this.seed = seed; this.world = world; this.store = store;
+        this.structures = structures;
         this.level = ((CraftWorld) world).getHandle();
         this.minSection = level.getMinSectionY();
         this.sections = level.getSectionsCount();
@@ -280,11 +287,14 @@ public final class BaselineWorld {
      * Generates a region, from an empty world like any other, and hands out its chunks in the form they are saved
      * in. Main thread; the future completes on the main thread.
      */
-    synchronized CompletableFuture<List<Saved>> export(long key) {
-        CompletableFuture<List<Saved>> result = exports.computeIfAbsent(key, ignored -> new CompletableFuture<>());
+    synchronized CompletableFuture<Exported> export(long key, TreeJoin join) {
+        Export export = exports.computeIfAbsent(key, ignored -> new Export(join, new CompletableFuture<>()));
         if (!running) startNext();
-        return result;
+        return export.result();
     }
+
+    /** What the copies of this seed's terrain are kept under. */
+    String identity() { return identity(seed, structures, Bukkit.getMinecraftVersion(), RandomPrecision.flags()); }
 
     /** Forgets the regions asked for pre-generation that have not started. */
     synchronized void cancelExports() { exports.clear(); }
@@ -376,7 +386,7 @@ public final class BaselineWorld {
     /** Main thread, while the region's chunks are still loaded. */
     private void finish(long key, Region region, long started, Throwable failure) {
         if (instance != this) return;
-        CompletableFuture<List<Saved>> export;
+        Export export;
         synchronized (this) {
             export = exports.remove(key);
             if (failure == null) {
@@ -387,7 +397,7 @@ public final class BaselineWorld {
         }
         if (export == null) clear(0);
         else if (failure != null) {
-            export.completeExceptionally(failure);
+            export.result().completeExceptionally(failure);
             clear(0);
         } else extract(key, new ArrayList<>(REGION * REGION), export);
     }
@@ -396,7 +406,7 @@ public final class BaselineWorld {
      * Takes the region's chunks in saved form, a few per tick so the server keeps its pace. They stay loaded
      * meanwhile, because nothing unloads in this world before {@link #clear}. Main thread.
      */
-    private void extract(long key, List<Saved> saved, CompletableFuture<List<Saved>> result) {
+    private void extract(long key, List<Saved> saved, Export export) {
         if (instance != this) return;
         var holders = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
         try {
@@ -410,17 +420,50 @@ public final class BaselineWorld {
                 saved.add(new Saved(x, z, SerializableChunkData.copyOf(level, full), entities == null ? null : entities.save()));
             }
         } catch (RuntimeException | LinkageError problem) {
-            result.completeExceptionally(problem);
+            export.result().completeExceptionally(problem);
             clear(0);
             return;
         }
         if (saved.size() < REGION * REGION) {
-            Bukkit.getScheduler().runTaskLater(plugin, () -> extract(key, saved, result), 1L);
+            Bukkit.getScheduler().runTaskLater(plugin, () -> extract(key, saved, export), 1L);
+            return;
+        }
+        List<TreeJoin.Placed> trees;
+        try { trees = export.join().spill(trees(key, export.join()), (int) key * REGION * 16, (int) (key >> 32) * REGION * 16); }
+        catch (RuntimeException | LinkageError problem) {
+            export.result().completeExceptionally(problem);
+            clear(0);
             return;
         }
         // Cleared first: completing may ask for the next region at once.
         clear(0);
-        result.complete(saved);
+        export.result().complete(new Exported(saved, trees));
+    }
+
+    /** The logs and natural leaves of a region and its ring, while they are still loaded. Main thread. */
+    private it.unimi.dsi.fastutil.longs.Long2ObjectMap<net.minecraft.world.level.block.state.BlockState> trees(long key, TreeJoin join) {
+        var trees = new it.unimi.dsi.fastutil.longs.Long2ObjectOpenHashMap<net.minecraft.world.level.block.state.BlockState>();
+        var holders = ((ChunkSystemServerLevel) level).moonrise$getChunkTaskScheduler().chunkHolderManager;
+        int x0 = (int) key * REGION - RING, z0 = (int) (key >> 32) * REGION - RING;
+        for (int z = z0; z < z0 + SIDE; z++) {
+            for (int x = x0; x < x0 + SIDE; x++) {
+                NewChunkHolder holder = holders.getChunkHolder(x, z);
+                ChunkAccess chunk = holder == null ? null : holder.getCurrentChunk();
+                if (chunk == null) throw new IllegalStateException("chunk " + x + "," + z + " is no longer loaded");
+                var parts = chunk.getSections();
+                for (int s = 0; s < parts.length; s++) {
+                    if (!parts[s].maybeHas(join::concerns)) continue;
+                    int base = (minSection + s) * 16;
+                    for (int at = 0; at < 4096; at++) {
+                        var state = parts[s].getBlockState(at & 15, at >> 8, at >> 4 & 15);
+                        if (join.concerns(state)) {
+                            trees.put(net.minecraft.core.BlockPos.asLong(x * 16 + (at & 15), base + (at >> 8), z * 16 + (at >> 4 & 15)), state);
+                        }
+                    }
+                }
+            }
+        }
+        return trees;
     }
 
     private static CompletableFuture<?> all(List<CompletableFuture<?>> steps) {

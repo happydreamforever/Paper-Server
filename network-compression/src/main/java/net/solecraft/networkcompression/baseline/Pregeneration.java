@@ -28,6 +28,7 @@ import org.bukkit.plugin.Plugin;
  * client computes for itself, so sending it costs a small part of ordinary terrain, and it is only read from
  * disk when a player arrives. A chunk the real world already has in full is left as it is. One region at a
  * time, behind the regions players wait for; running the same area again continues where it was stopped.
+ * When the regions are written, the {@link TreeStitcher trees along their borders} are joined.
  */
 public final class Pregeneration {
     /** Largest area accepted at once, in regions: about 25,000 blocks square. */
@@ -47,11 +48,14 @@ public final class Pregeneration {
     /** Regions finished in all, and those that needed no work. */
     private int done, skipped, failures;
     private long written, unchanged, busy;
-    private boolean stopped, finished;
+    private boolean stopped, finished, joining;
+    private final List<Long> regions;
+    private final TreeStitcher stitcher;
 
     private Pregeneration(Plugin plugin, BaselineWorld baseline, ServerLevel target, List<Long> regions, Consumer<String> report) {
         this.plugin = plugin; this.baseline = baseline; this.target = target; this.report = report;
-        this.left = new ArrayDeque<>(regions); this.total = regions.size();
+        this.left = new ArrayDeque<>(regions); this.total = regions.size(); this.regions = regions;
+        this.stitcher = new TreeStitcher(plugin, target, plugin.getDataFolder().toPath().resolve("trees").resolve(baseline.identity()));
     }
 
     /** Why the baseline terrain must not be written into this world, or null when it may. Main thread. */
@@ -117,6 +121,7 @@ public final class Pregeneration {
     }
 
     public String progress() {
+        if (joining && !finished) return done + "/" + total + " regions written; now joining the trees along their borders.";
         long seconds = (System.nanoTime() - started) / 1_000_000_000L;
         int worked = done - skipped;
         String pace = worked == 0 ? "" : String.format(", %.1f s per region, about %s left", (double) seconds / worked,
@@ -140,8 +145,7 @@ public final class Pregeneration {
         }
         Long key = left.poll();
         if (key == null) {
-            finished = true;
-            report.accept("Pre-generation finished in " + duration((System.nanoTime() - started) / 1_000_000_000L) + ": " + progress());
+            finish();
             return;
         }
         if (System.nanoTime() - reported >= REPORT_NANOS) {
@@ -159,11 +163,29 @@ public final class Pregeneration {
         }));
     }
 
+    private void finish() {
+        joining = true;
+        report.accept("Pre-generation: all regions written; joining the trees along their borders.");
+        stitcher.run(regions, () -> stopped).whenComplete((summary, failure) -> onMain(() -> {
+            if (stopped) return;
+            finished = true;
+            if (failure != null) report.accept("Joining the trees along region borders failed: " + failure);
+            else report.accept(summary);
+            report.accept("Pre-generation finished in " + duration((System.nanoTime() - started) / 1_000_000_000L) + ": " + progress());
+        }));
+    }
+
     private void generate(long key) {
-        baseline.export(key)
-            .thenApplyAsync(saved -> {
+        baseline.export(key, stitcher.join())
+            .thenApplyAsync(exported -> {
+                List<BaselineWorld.Saved> saved = exported.chunks();
                 CompoundTag[] data = new CompoundTag[saved.size()];
-                for (int i = 0; i < data.length; i++) data[i] = saved.get(i).chunk().write();
+                for (int i = 0; i < data.length; i++) {
+                    data[i] = saved.get(i).chunk().write();
+                    data[i].putByte(TreeStitcher.MARK, (byte) 1);
+                }
+                // Kept before any chunk is marked written, so a region that is never generated again has it.
+                stitcher.save(key, exported.trees());
                 return new Written(saved, data);
             }, ForkJoinPool.commonPool())
             // Asked again now: the world may have made some of these chunks meanwhile.

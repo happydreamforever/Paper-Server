@@ -399,9 +399,12 @@ public final class ChunkBodyCodec {
     private static final class Freqs {
         final int[] f;
         final int[] cum;
-        final int total;
+        int total;
         Freqs(int[] f) {
             this.f = f; cum = new int[f.length + 1];
+            sum();
+        }
+        void sum() {
             for (int i = 0; i < f.length; i++) cum[i + 1] = cum[i] + f[i];
             total = cum[f.length];
         }
@@ -409,8 +412,8 @@ public final class ChunkBodyCodec {
 
     private Freqs cellFreqs(int[] set, int yc, int below, int west, int north) {
         int m = set.length;
-        Prior.Ctx x3 = prior.c3.get(key3(yc, below, west, north));
-        Prior.Ctx x1 = prior.c1.get(key1(yc, below));
+        Prior.Ctx x3 = prior.context3(key3(yc, below, west, north));
+        Prior.Ctx x1 = prior.context1(key1(yc, below));
         long[] p = new long[m];
         long sum = 0;
         long uniform = SCALE / m;
@@ -440,7 +443,9 @@ public final class ChunkBodyCodec {
         /** Codes light arrays as the cells that differ from the baseline's. */
         final LightFrame.Model lightCells = new LightFrame.Model();
         final Bit[] sectionSame = bits(2), lightSame = bits(4), flags = bits(8), lightUniform = bits(2), lightFull = bits(2);
-        final Map<Long, Adaptive> adaptive = new HashMap<>();
+        final LongMap<Context> contexts = new LongMap<>(512);
+        /** Counts the mixed sections coded, to tell which section a context's table belongs to. */
+        int section;
     }
 
     private static Bit[] bits(int n) { Bit[] b = new Bit[n]; for (int i = 0; i < n; i++) b[i] = new Bit(); return b; }
@@ -489,31 +494,81 @@ public final class ChunkBodyCodec {
         }
     }
 
-    /** What this chunk has shown so far in one context; blended into the shared prior while coding. */
-    static final class Adaptive {
-        final Map<Integer, Integer> counts = new HashMap<>();
-        int total;
-        void add(int id) { counts.merge(id, 1, Integer::sum); total++; }
+    /**
+     * One context: the prior's table for the current section's states, and what this chunk has shown in the
+     * context so far, which is blended into that table while coding.
+     */
+    static final class Context {
+        private Freqs table;
+        private int section;
+        private int[] ids = new int[4], counts = new int[4];
+        private int size, total;
+
+        void add(int id) {
+            total++;
+            for (int i = 0; i < size; i++) if (ids[i] == id) { counts[i]++; return; }
+            if (size == ids.length) { ids = Arrays.copyOf(ids, size * 2); counts = Arrays.copyOf(counts, size * 2); }
+            ids[size] = id;
+            counts[size++] = 1;
+        }
+    }
+
+    /** The context of a cell, with its table made for the current section. */
+    private Context context(State state, long key, int[] set, int yc, int below, int west, int north) {
+        Context context = state.contexts.get(key);
+        if (context == null) state.contexts.add(key, context = new Context());
+        if (context.section != state.section) {
+            context.table = cellFreqs(set, yc, below, west, north);
+            context.section = state.section;
+        }
+        return context;
     }
 
     static final int ADAPT_K = 24;
 
-    /** Prior table blended with what the chunk has shown in the same context. */
-    private static Freqs blend(Freqs base, int[] set, Adaptive seen) {
-        if (seen == null || seen.total == 0) return base;
+    /**
+     * Prior table blended with what the chunk has shown in the same context, written into {@code out}.
+     * <p>
+     * The quotients are of whole numbers below 2^53, where a division of doubles rounds down to the same whole
+     * number as a division of longs, and takes a fraction of the time.
+     */
+    private static Freqs blend(Context seen, int[] set, Freqs out) {
+        Freqs base = seen.table;
+        if (seen.total == 0) return base;
         int m = set.length;
         long k = ADAPT_K, n = seen.total;
-        int[] f = new int[m];
+        int[] f = out.f;
         long room = 65536 - m;
-        for (int s = 0; s < m; s++) {
-            Integer c = seen.counts.get(set[s]);
-            long mixed = k * base.f[s] + (c == null ? 0 : c) * 65536L;
-            f[s] = 1 + (int) (mixed * room / ((k + n) * 65536L));
+        double divisor = (k + n) * 65536L;
+        for (int s = 0; s < m; s++) f[s] = 1 + (int) ((double) (k * base.f[s] * room) / divisor);
+        for (int i = 0; i < seen.size; i++) {
+            int s = Arrays.binarySearch(set, seen.ids[i]);
+            if (s >= 0) f[s] = 1 + (int) ((double) ((k * base.f[s] + seen.counts[i] * 65536L) * room) / divisor);
         }
-        return new Freqs(f);
+        out.sum();
+        return out;
     }
 
     static int[] sortedDistinct(int[] cells) {
+        long[] seen = new long[512];
+        int last = -1, highest = 0;
+        boolean small = true;
+        for (int id : cells) {
+            if (id < 0 || id >= 32768) { small = false; break; }
+            if (id == last) continue;
+            seen[id >> 6] |= 1L << id;
+            last = id;
+            if (id > highest) highest = id;
+        }
+        if (small && cells.length > 0) {
+            int count = 0;
+            for (int w = 0; w <= highest >> 6; w++) count += Long.bitCount(seen[w]);
+            int[] distinct = new int[count];
+            for (int w = 0, n = 0; n < count; w++) {
+                for (long bits = seen[w]; bits != 0; bits &= bits - 1) distinct[n++] = w << 6 | Long.numberOfTrailingZeros(bits);
+            }
+            return distinct;
+        }
         int[] copy = cells.clone();
         Arrays.sort(copy);
         int n = 0;
@@ -903,7 +958,8 @@ public final class ChunkBodyCodec {
         int[] set = sortedDistinct(cells);
         int m = set.length;
         if (m <= 1) return;
-        Map<Long, Freqs> memo = new HashMap<>();
+        state.section++;
+        Freqs blended = new Freqs(new int[m]);
         boolean[] differs = base == null ? null : new boolean[CELLS];
         for (int i = 0; i < CELLS; i++) {
             int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
@@ -918,16 +974,17 @@ public final class ChunkBodyCodec {
                 hit = cells[i] == base[i];
                 differChance(state, differs, i, base[i]).write(coder, !hit);
             }
+            Context context = state.contexts.get(key);
             if (!hit) {
-                Freqs table = memo.get(key);
-                if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
-                table = blend(table, set, state.adaptive.get(key));
+                context = context(state, key, set, yc, below, west, north);
+                Freqs table = blend(context, set, blended);
                 int symbol = Arrays.binarySearch(set, cells[i]);
                 if (expected < 0) coder.encode(table.cum[symbol], table.f[symbol], table.total);
                 else coder.encode(table.cum[symbol] - (symbol > expected ? table.f[expected] : 0), table.f[symbol], table.total - table.f[expected]);
             }
             if (differs != null) differs[i] = cells[i] != base[i];
-            state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
+            if (context == null) state.contexts.add(key, context = new Context());
+            context.add(cells[i]);
         }
     }
 
@@ -935,7 +992,8 @@ public final class ChunkBodyCodec {
         int m = set.length;
         int[] cells = new int[CELLS];
         if (m == 1) { Arrays.fill(cells, set[0]); return cells; }
-        Map<Long, Freqs> memo = new HashMap<>();
+        state.section++;
+        Freqs blended = new Freqs(new int[m]);
         boolean[] differs = base == null ? null : new boolean[CELLS];
         for (int i = 0; i < CELLS; i++) {
             int x = i & 15, z = (i >> 4) & 15, y = i >> 8;
@@ -945,11 +1003,11 @@ public final class ChunkBodyCodec {
             long key = key3(yc, below, west, north);
             int expected = base == null ? -1 : Arrays.binarySearch(set, base[i]);
             boolean hit = expected >= 0 && !differChance(state, differs, i, base[i]).read(coder);
+            Context context = state.contexts.get(key);
             if (hit) cells[i] = base[i];
             else {
-                Freqs table = memo.get(key);
-                if (table == null) { table = cellFreqs(set, yc, below, west, north); memo.put(key, table); }
-                table = blend(table, set, state.adaptive.get(key));
+                context = context(state, key, set, yc, below, west, north);
+                Freqs table = blend(context, set, blended);
                 if (expected < 0) {
                     int target = coder.target(table.total);
                     int symbol = 0;
@@ -973,7 +1031,8 @@ public final class ChunkBodyCodec {
                 }
             }
             if (differs != null) differs[i] = cells[i] != base[i];
-            state.adaptive.computeIfAbsent(key, k -> new Adaptive()).add(cells[i]);
+            if (context == null) state.contexts.add(key, context = new Context());
+            context.add(cells[i]);
         }
         return cells;
     }

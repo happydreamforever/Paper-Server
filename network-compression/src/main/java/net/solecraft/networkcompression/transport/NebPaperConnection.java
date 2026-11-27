@@ -191,6 +191,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private EntityPacer pacer;
     private io.netty.util.concurrent.ScheduledFuture<?> paceTask;
     private static final long PACE_CHECK_MS = 100;
+    /** The last chunk body written in the canonical form, and what it was written from. */
+    private byte[] lastSnapshot, lastCanonical;
     /** Chunks sent without their hidden terrain and still to be sent whole; null when switched off. */
     private PartialChunks partial;
     private SurfaceCut.Terrain terrain;
@@ -1065,8 +1067,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (!baselineOffered) return snapshot;
         var support = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get();
         if (support == null) return snapshot;
-        try { return support.canonical(snapshot); }
-        catch (RuntimeException unusual) { return snapshot; }
+        // One packet is looked at several times on its way out, and writing it anew costs more than comparing.
+        if (Arrays.equals(snapshot, lastCanonical)) return lastCanonical;
+        if (Arrays.equals(snapshot, lastSnapshot)) return lastCanonical;
+        try {
+            byte[] canonical = support.canonical(snapshot);
+            lastSnapshot = snapshot;
+            lastCanonical = canonical;
+            return canonical;
+        } catch (RuntimeException unusual) { return snapshot; }
     }
 
     /**

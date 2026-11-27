@@ -54,9 +54,23 @@ public final class Prior {
     static { for (int i = 0; i <= 16; i++) FLAT_LIGHT[i] = i * 4096; }
     private final int[][] uniformFreq = new int[UNIFORM_CONTEXTS][];
 
+    /** {@link #c1} and {@link #c3} again, for quick lookups while coding; only read afterwards. */
+    private final LongMap<Ctx> quick1, quick3;
+
+    Ctx context1(long key) { return quick1.get(key); }
+
+    Ctx context3(long key) { return quick3.get(key); }
+
+    private static LongMap<Ctx> quick(Map<Long, Ctx> contexts) {
+        LongMap<Ctx> quick = new LongMap<>(contexts.size());
+        contexts.forEach(quick::add);
+        return quick;
+    }
+
     Prior(long[] c0, Map<Long, Ctx> c1, Map<Long, Ctx> c3, int[] presenceIds, int[] presenceAfterPresent,
           int[] presenceAfterAbsent, int[] uniformContextIds, Ctx[] uniformDistribution, int[][] modeFreq, Map<Long, Ctx> light) {
         this.c0 = c0; this.c1 = c1; this.c3 = c3;
+        this.quick1 = quick(c1); this.quick3 = quick(c3);
         long sum = 0;
         for (long count : c0) sum += count;
         this.t0 = sum;
