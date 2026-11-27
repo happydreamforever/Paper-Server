@@ -1,6 +1,6 @@
 # Network compression: usage guide
 
-Server plugin **SolecraftNetworkCompression 1.17.0** and client mod **amethyst-neb `1.21.11-2+solecraft.31`**,
+Server plugin **SolecraftNetworkCompression 1.18.0** and client mod **amethyst-neb `1.21.11-2+solecraft.31`**,
 branch `feature/network-bandwidth-optimization` in both repositories. This file is identical in
 Paper-Server and Amethyst-Android. For problems, see the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md).
@@ -25,6 +25,10 @@ Paper-Server and Amethyst-Android. For problems, see the
   clients ask, behind the real world's chunks, and keeps it on disk. The client keeps what it generated
   too. Terrain is never held back for prediction: a chunk that arrives before both sides are ready is
   sent whole.
+- **Surface first.** A new chunk away from the player that neither side can predict yet is sent without
+  the terrain hidden from above: everything a few blocks below the ground goes as plain rock without light.
+  The surface appears as soon as before, at roughly a third to a half of the bytes; the whole chunk
+  [follows later](#surface-first).
 - **Gathered block changes.** Changes of blocks more than 16 blocks from the player (mostly flowing
   water and lava) wait up to half a second and travel together.
 - **Compact movement.** The client writes movement packets in a few bytes each.
@@ -37,7 +41,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 
 | Side | File | Where it goes | Contains |
 |---|---|---|---|
-| Server | `solecraft-network-compression-1.17.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
+| Server | `solecraft-network-compression-1.18.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
 | Client | `amethyst-neb.jar` | inside the APK; the launcher copies it to `<gameDir>/mods/` | mod + the Fabric API modules it uses + Zstd + LevelDB |
 
 Exactly one file per side. Keep only one `solecraft-network-compression-*.jar` in `plugins/`.
@@ -45,7 +49,8 @@ The APK no longer ships `fabric-api-neb.jar`: on the first launch after upgradin
 renames an old copy to `fabric-api-neb.jar.disabled-by-neb`, unless another installed mod still
 needs Fabric API. Android Zstd natives come from the APK, so update the APK, not just the jar.
 
-**Upgrade both sides together.** Plugin 1.17.0 and solecraft.31 share a new prediction protocol; with a mixed pair the connection is still compressed, but chunks are sent plain
+**Client versions.** Plugins 1.17.0 and 1.18.0 and solecraft.31 share one prediction protocol, so 1.18.0
+needs no new client. With an older client the connection is still compressed, but chunks are sent plain
 and without prediction. **Check the client version after installing an APK**: the game log must list
 `neb-fabric 1.21.11-2+solecraft.31`, with the Fabric API modules nested under it and no separate
 `fabric-api` mod.
@@ -60,7 +65,7 @@ Gradle calls):
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Result: `network-compression\build\libs\solecraft-network-compression-1.17.0.jar`.
+Result: `network-compression\build\libs\solecraft-network-compression-1.18.0.jar`.
 
 Client, from the Amethyst-Android checkout:
 
@@ -86,10 +91,10 @@ To build and test only the mod: `cd docs\neb-mod` then `.\gradlew.bat test bundl
 
 Old settings are migrated automatically on first start:
 
-- an older server `config.yml` is rewritten as version 8 with new keys added and current comments.
-  Every value you set is kept except `transport.near-terrain-first` and
-  `transport.terrain-chunks-per-second`, which are switched off once because they make the world appear
-  later (setting them again keeps them); the old file stays as `config.v<N>.yml.bak`, and the console lists what
+- an older server `config.yml` is rewritten as version 9 with new keys added and current comments.
+  Every value you set is kept, except that a file older than version 8 has
+  `transport.near-terrain-first` and `transport.terrain-chunks-per-second` switched off once because they
+  make the world appear later (setting them again keeps them); the old file stays as `config.v<N>.yml.bak`, and the console lists what
   changed (for example a recommendation when your `batch-wait-ms` is below the default of 100);
 - a client file that still holds the old upload window of 200 ms moves to the new default of 400;
 - client `NotEnoughBandwidthConfig.json` becomes `solecraft-network-compression.json`; the old file
@@ -114,6 +119,8 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.block-batch-ms` | `500` | Longest time a change of a block more than 16 blocks from the player waits to be sent with others (0-2000; `0` = each at once). |
 | `transport.prediction-store` | `true` | Keep every region generated for prediction on disk (about 0.35 MB per 8x8 chunks), so it is generated once and read afterwards. |
 | `transport.prediction-store-max-mb` | `8000` | Most disk space for those copies. |
+| `transport.underground-later` | `true` | Send new terrain [surface first](#surface-first), what lies below the ground later. |
+| `transport.underground-chunks-per-second` | `2` | Chunks per second completed for a player who cannot predict them (1-20); predicted ones follow about seven times as fast. |
 | `transport.near-terrain-first` | `false` | **The world appears later.** A chunk the client does not store waits until both sides hold its terrain: never the 3x3 around the player, at most 30 s. Needs `baseline`. |
 | `transport.pace-far-entities` | `true` | Send movement of entities more than 24 blocks away 2.5 times a second; they move less smoothly at that distance. |
 | `transport.compact-movement` | `true` | Let capable clients write movement packets compactly (positions rounded to under a millionth of a block, rotation to 1/64 degree). Needs `field-codec`. |
@@ -177,6 +184,10 @@ Player111 | now 1.95 KB/s (down 1.80 KB/s, up 147 B/s, 39 pkt/s) | peak10s 6.41 
 | `9m12s 2.04 MB` | Session length and total bytes, both directions. |
 | `NEB p3 ...` | Transport state: protocol, cache references, full chunks sent, cache misses. Other states: `NEB negotiating`, `uncompressed (no NEB)`, `NEB off`. |
 
+When a player leaves, `underground later: N chunks sent without it first; sent whole again A near the
+player, B from the client's own terrain, C after waiting; D still partial` summarises
+[surface first](#surface-first). Chunks the client dropped before they were completed make up the rest.
+
 **State lines**, printed once:
 
 - `Player111: compression active (protocol 3, compact headers, field codec, inline frames, terrain cache manifest received, terrain held 0.4 s)`
@@ -224,6 +235,29 @@ The client game log gets, per session:
   judging a real link.
 - **Ping.** Keep-alives ride in the batches, so the ping shown in the tab list includes up to
   `batch-wait-ms` + `uploadBatchMs` of batching delay. It is not extra network latency for actions.
+
+## Surface first
+
+With `transport.underground-later` (default on), a new overworld chunk that would otherwise be sent from
+scratch goes in two steps:
+
+1. **First**, with everything a few blocks below the ground written as stone (deepslate below height 0), without
+   light or block entities there. Ground means natural blocks: trees, water and anything built from planks,
+   bricks, cobblestone or glass stay as they are, with all that is above them.
+2. **Later**, the whole chunk again:
+   - at once when a player comes next to it (the nine chunks around a player are always whole);
+   - from about two seconds after new chunks stop arriving, or ten seconds at the latest: predicted chunks as
+     soon as the client's own terrain is ready (about 13 a second), where they cost very little;
+   - otherwise after 10 s (30 s while the client is generating that terrain; 3 s for the second ring around the
+     player), `underground-chunks-per-second` a second, nearest first.
+
+A chunk the client stores is still sent as a reference, and a chunk both sides can predict goes whole.
+Nothing higher than 12 blocks below the player's feet is hidden, so a player underground sees their own
+level as it is.
+
+**What it looks like:** until a chunk is completed, a cave or ravine seen from two chunks or farther can
+look filled with stone, and so can the face of a steep cliff or the space under an overhang. The surface
+itself, trees and water are exact. This needs no client change.
 
 ## Pre-generating the map
 

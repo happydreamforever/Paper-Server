@@ -90,6 +90,17 @@ class PluginSettingsTest {
         assertEquals(3, chosenAgain.getDouble("transport.terrain-chunks-per-second"));
     }
 
+    @Test void hiddenTerrainFollowsLaterUnlessSwitchedOff() {
+        assertEquals(2, PluginSettings.read(new YamlConfiguration()).hiddenChunksPerSecond());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.underground-chunks-per-second", 99);
+        assertEquals(20, PluginSettings.read(config).hiddenChunksPerSecond());
+        config.set("transport.underground-chunks-per-second", 0);
+        assertEquals(1, PluginSettings.read(config).hiddenChunksPerSecond(), "completing never stops");
+        config.set("transport.underground-later", false);
+        assertEquals(0, PluginSettings.read(config).hiddenChunksPerSecond());
+    }
+
     @Test void terrainCopiesHaveASizeLimitAndCanBeTurnedOff() {
         assertEquals(8_000_000_000L, PluginSettings.read(new YamlConfiguration()).predictionStoreBytes());
         YamlConfiguration config = new YamlConfiguration();

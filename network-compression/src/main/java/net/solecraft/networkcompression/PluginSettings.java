@@ -12,8 +12,8 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
                              boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
-                             long predictionStoreBytes, int blockBatchMillis) {
-    public static final int CONFIG_VERSION = 8;
+                             long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond) {
+    public static final int CONFIG_VERSION = 9;
     /** From this version on, the settings that make terrain appear later are off unless chosen again. */
     private static final int NO_TERRAIN_DELAY_VERSION = 8;
     /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
@@ -48,7 +48,9 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             clamp(config.getInt("transport.light-batch-ms", 500), 0, 2000),
             config.getBoolean("transport.prediction-store", true)
                 ? clamp(config.getInt("transport.prediction-store-max-mb", 8000), 0, 1_000_000) * MB : 0,
-            clamp(config.getInt("transport.block-batch-ms", 500), 0, 2000));
+            clamp(config.getInt("transport.block-batch-ms", 500), 0, 2000),
+            config.getBoolean("transport.underground-later", true)
+                ? clamp(config.getInt("transport.underground-chunks-per-second", 2), 1, 20) : 0);
     }
 
     /** True for files written by plugin 1.0.x, which had no {@code config-version}. */

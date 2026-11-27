@@ -120,6 +120,11 @@ public final class ChunkCodecSupport {
 
     public byte[] decode(byte[] encoded, int minY, byte[] baseline) { return codec.decode(encoded, minY, baseline); }
 
+    /** The body without the terrain hidden from above, or null when nothing would be left out; see {@link SurfaceCut}. */
+    public byte[] surfaceOnly(byte[] body, SurfaceCut.Terrain terrain, int minY, int keepFrom) {
+        return SurfaceCut.apply(codec, terrain, body, minY, keepFrom);
+    }
+
     /** The chunk body written in the one form both ends use; see {@link ChunkBodyCodec#canonical}. */
     public byte[] canonical(byte[] body) { return codec.canonical(body); }
 

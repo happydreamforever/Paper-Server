@@ -220,7 +220,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             settings.compactMovement() && player.getListeningPluginChannels().contains(NebPaperConnection.MOVE_CAPABILITY),
             player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY),
             settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis(),
-            player.getListeningPluginChannels().contains(NebPaperConnection.BLOCK_BATCH_CAPABILITY) ? settings.blockBatchMillis() : 0);
+            player.getListeningPluginChannels().contains(NebPaperConnection.BLOCK_BATCH_CAPABILITY) ? settings.blockBatchMillis() : 0,
+            settings.hiddenChunksPerSecond());
         var baseline = BaselineWorld.get();
         if (baselineCapable && baseline != null && player.getWorld().getEnvironment() == org.bukkit.World.Environment.NORMAL) {
             // Copies kept on disk are read while the connection is being set up, ahead of the first chunks.

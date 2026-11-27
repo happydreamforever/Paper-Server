@@ -246,7 +246,7 @@ public final class ChunkBodyCodec {
      * Writes the section header count and block container as vanilla would for these cells with this
      * palette (freshly generated chunks keep insertion order and unused entries), or returns false.
      */
-    private boolean writeWithPalette(Out out, int[] cells, int[] palette) {
+    boolean writeWithPalette(Out out, int[] cells, int[] palette) {
         int m = palette.length;
         if (m < 1 || m > 256) return false;
         int[] index = new int[CELLS];

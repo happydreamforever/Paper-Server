@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 8
+config-version: 9
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -55,6 +55,14 @@ transport:
   # others, which cuts what flowing water and lava cost. Closer changes, and your own, are never delayed.
   # 0-2000; 0 sends each at once. Used with clients that support it (solecraft.31+).
   block-batch-ms: 500
+  # Send new terrain first without what lies hidden below the ground, as plain rock, and that part a little
+  # later: joining and teleporting then need much less traffic at once and the surface appears no later.
+  # Until it follows, a cave seen from a distance can look filled in. The chunks next to a player are always
+  # whole, and a chunk is completed as soon as a player comes next to it. Overworld, any NEB client.
+  underground-later: true
+  # Chunks per second completed for a player who cannot predict them; predicted ones follow about seven times
+  # as fast. 1-20. Higher completes the underground sooner and uses more traffic meanwhile.
+  underground-chunks-per-second: 2
   # Most chunks per second sent to each player; 0 leaves Paper's own limit (75). Lower values spread the
   # traffic of joining, teleporting and exploring over more time: THE WORLD APPEARS LATER. Applies to every
   # player, with or without the client mod. Paper does not go below 1.

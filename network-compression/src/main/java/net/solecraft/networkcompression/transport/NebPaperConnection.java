@@ -26,6 +26,8 @@ import net.minecraft.server.network.ServerGamePacketListenerImpl;
 import net.solecraft.networkcompression.chunkcodec.BaselineReport;
 import net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport;
 import net.solecraft.networkcompression.chunkcodec.BlockBatch;
+import net.solecraft.networkcompression.chunkcodec.NmsTerrain;
+import net.solecraft.networkcompression.chunkcodec.SurfaceCut;
 import net.solecraft.networkcompression.transport.wire.*;
 import net.solecraft.networkcompression.logging.DebugLog;
 import net.solecraft.networkcompression.logging.NetworkLoggingService;
@@ -58,7 +60,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String IMPLICIT_CACHE_CAPABILITY = "neb:implicit_cache_v1";
     /** Later client abilities, decided at install time from the client's advertisement and config. */
     public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
-                         int blockBatchMillis) {
+                         int blockBatchMillis, int hiddenChunksPerSecond) {
         public static final Extras NONE = new Extras(false, false, false, false);
         /** Without gathering: every light update is sent as a batch of its own, and every block change at once. */
         public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities) {
@@ -67,9 +69,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis) {
             this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, 0);
         }
+        public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
+                      int blockBatchMillis) {
+            this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, 0);
+        }
         public Extras {
             lightBatchMillis = Math.max(0, Math.min(2000, lightBatchMillis));
             blockBatchMillis = Math.max(0, Math.min(2000, blockBatchMillis));
+            hiddenChunksPerSecond = Math.max(0, Math.min(20, hiddenChunksPerSecond));
         }
     }
     /** Changes of blocks no farther than this from the player, in every direction, are never kept waiting. */
@@ -184,6 +191,18 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private EntityPacer pacer;
     private io.netty.util.concurrent.ScheduledFuture<?> paceTask;
     private static final long PACE_CHECK_MS = 100;
+    /** Chunks sent without their hidden terrain and still to be sent whole; null when switched off. */
+    private PartialChunks partial;
+    private SurfaceCut.Terrain terrain;
+    private io.netty.util.concurrent.ScheduledFuture<?> partialTask;
+    private long partialChunks;
+    private static final long PARTIAL_CHECK_MS = 100;
+    /** Terrain this far below the player's feet, and everything above, is never left out. */
+    private static final int KEPT_BELOW_PLAYER = 12;
+    /** Sends chunks to the client once more, from the server thread. */
+    private Consumer<List<Long>> resend = this::sendAgain;
+    void terrain(SurfaceCut.Terrain blocks) { terrain = blocks; }
+    void resend(Consumer<List<Long>> chunks) { resend = chunks; }
     /** Chunks waiting for the terrain to compare with, with the packets that follow them; null when switched off. */
     private ChunkHold<HeldPacket> chunkHold;
     private boolean releasingChunks;
@@ -297,6 +316,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.blockBatchMillis = extras.blockBatchMillis();
         handler.implicitCache = handler.chunkCodec && extras.implicitCache();
         if (handler.baselineOffered && extras.waitForTerrain()) handler.chunkHold = new ChunkHold<>();
+        if (inlineCapable && extras.hiddenChunksPerSecond() > 0) handler.partial = new PartialChunks(extras.hiddenChunksPerSecond());
         if (inlineCapable && extras.paceEntities()) handler.pacer = new EntityPacer();
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
@@ -353,12 +373,14 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         listener.connection.channel.eventLoop().execute(() -> {
             transitioning = true; references.clear(); suppressed.clear(); retryPlain.clear();
             if (blocks != null) blocks.clear();
+            if (partial != null) partial.clear();
         });
     }
     public void changeWorld(ServerLevel next) {
         listener.connection.channel.eventLoop().execute(() -> {
             String previous = dimension(world); world = next; transitioning = false; references.clear(); suppressed.clear(); retryPlain.clear();
             if (blocks != null) blocks.clear();
+            if (partial != null) partial.clear();
             networkLog("neb_world_change", true, out -> out.addProperty("from_dimension", previous));
         });
     }
@@ -429,6 +451,18 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 return;
             }
         }
+        if (partial != null && type != null) {
+            if (chunkPacket && enabled && !passingBundle) {
+                ByteBuf shell = withoutHidden(source, copy);
+                if (shell != null) {
+                    source.release();
+                    source = shell;
+                    message = shell;
+                    copy = shell.duplicate();
+                    VarInt.read(copy);
+                }
+            } else followPartial(type, copy);
+        }
         // A chunk sent whole, or forgotten, makes the changes waiting for it pointless.
         if (blocks != null && type != null) dropBlocks(type, copy);
         // Every packet from here on reaches the client, so this is where its light is remembered.
@@ -498,6 +532,99 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             return;
         }
         enqueue(ctx, type, copy, source, promise);
+    }
+
+    /**
+     * The chunk packet without the terrain hidden from above, for a chunk away from the player that would
+     * otherwise be sent from scratch; null when it goes whole. A chunk sent like this is sent again later.
+     */
+    private ByteBuf withoutHidden(ByteBuf source, ByteBuf packetBody) {
+        if (packetBody.readableBytes() <= 8) return null;
+        int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
+        long position = position(x, z);
+        var support = ChunkCodecSupport.get();
+        // A chunk sent a second time is being completed, or something went wrong with it: either way it goes whole.
+        if (partial.contains(position) || transitioning || support == null || retryPlain.contains(position)
+            || world.dimension() != net.minecraft.world.level.Level.OVERWORLD
+            || PartialChunks.distance(position, playerChunkX(), playerChunkZ()) <= PartialChunks.FULL_WITHIN
+            || predicted(position)) {
+            partial.forget(position);
+            return null;
+        }
+        byte[] shell;
+        try {
+            byte[] whole = chunkBody(packetBody);
+            long hash = snapshotHash(whole);
+            // A chunk the client stores costs only a reference.
+            if (announced.contains(hash) || bloom != null && bloom.mightContain(hash)) return null;
+            if (terrain == null) terrain = NmsTerrain.get();
+            shell = support.surfaceOnly(whole, terrain, world.getMinY(), (int) Math.floor(listener.player.getY()) - KEPT_BELOW_PLAYER);
+        } catch (RuntimeException unusual) {
+            return null; // an unforeseen form of a chunk goes as it is
+        }
+        if (shell == null) return null;
+        partial.sent(position, System.nanoTime());
+        partialChunks++;
+        if (partialTask == null) partialTask = context.executor().scheduleAtFixedRate(this::completeChunks,
+            PARTIAL_CHECK_MS, PARTIAL_CHECK_MS, TimeUnit.MILLISECONDS);
+        int idLength = start - source.readerIndex();
+        ByteBuf out = Unpooled.buffer(idLength + 8 + shell.length);
+        out.writeBytes(source, source.readerIndex(), idLength);
+        out.writeBytes(packetBody, start, 8);
+        out.writeBytes(shell);
+        return out;
+    }
+
+    /** Forgets partial chunks the client drops. */
+    private void followPartial(String type, ByteBuf packetBody) {
+        switch (type) {
+            case "minecraft:forget_level_chunk" -> {
+                if (packetBody.readableBytes() == 8) partial.forget(packetBody.getLong(packetBody.readerIndex()));
+            }
+            case "minecraft:respawn", "minecraft:start_configuration", "minecraft:login" -> partial.clear();
+            // Sent whole before the transport was active, or inside a bundle.
+            case "minecraft:level_chunk_with_light" -> {
+                if (packetBody.readableBytes() > 8) {
+                    partial.forget(position(packetBody.getInt(packetBody.readerIndex()), packetBody.getInt(packetBody.readerIndex() + 4)));
+                }
+            }
+            default -> { }
+        }
+    }
+
+    private int playerChunkX() { return (int) Math.floor(listener.player.getX()) >> 4; }
+    private int playerChunkZ() { return (int) Math.floor(listener.player.getZ()) >> 4; }
+
+    /** Whether the client's own terrain can be used for this chunk now. */
+    private boolean predicted(long position) { return baselineOffered && clientHas(position) && serverTerrain.test(position); }
+
+    /** Whether the client is generating, or has reported, the terrain around this chunk. */
+    private boolean awaited(long position) {
+        if (!baselineOffered) return false;
+        long region = regionOfChunk((int) position, (int) (position >> 32));
+        if (heldRegions.contains(region)) return true;
+        for (long wanted : wantedRegions) if (wanted == region) return true;
+        return false;
+    }
+
+    private void completeChunks() {
+        if (closed || !enabled || reconfiguring || transitioning || partial.size() == 0) return;
+        try {
+            List<Long> due = partial.due(System.nanoTime(), playerChunkX(), playerChunkZ(), this::predicted, this::awaited);
+            if (!due.isEmpty()) resend.accept(due);
+        } catch (RuntimeException failure) { fail(failure); }
+    }
+
+    private void sendAgain(List<Long> positions) {
+        var level = listener.player.level();
+        level.getServer().execute(() -> {
+            if (listener.player.level() != level) return;
+            for (long position : positions) {
+                if (!io.papermc.paper.FeatureHooks.isChunkSent(listener.player, position)) continue;
+                var chunk = level.getChunkIfLoaded((int) position, (int) (position >> 32));
+                if (chunk != null) listener.send(new ClientboundLevelChunkWithLightPacket(chunk, level.getLightEngine(), null, null, true));
+            }
+        });
     }
 
     /** Forgets waiting block changes that a whole chunk or its removal supersedes. */
@@ -777,7 +904,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** A new overworld chunk, away from the player, that is neither stored by the client nor predictable yet. */
     private boolean worthWaiting(long position, ByteBuf packetBody) {
         if (transitioning || passingBundle || world.dimension() != net.minecraft.world.level.Level.OVERWORLD
-            || retryPlain.contains(position) || !chunkHold.mayWait(position, System.nanoTime())) return false;
+            || retryPlain.contains(position) || partial != null && partial.contains(position)
+            || !chunkHold.mayWait(position, System.nanoTime())) return false;
         if (clientHas(position) && serverTerrain.test(position)) return false;
         long hash = snapshotHash(chunkBody(packetBody));
         // A chunk sent again because the client could not use it must not wait, and one the client stores
@@ -1434,6 +1562,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (lightState != null) console("light: " + lightFrames + " updates sent as differences in " + lightBatches + " batches, "
             + lightVanillaBytes / 1000 + " KB as " + lightFrameBytes / 1000 + " KB before stream compression"
             + (lightRequests > 0 ? ", " + lightRequests + " chunks resent" : ""));
+        if (partial != null) {
+            long[] asked = partial.asked();
+            console("underground later: " + partialChunks + " chunks sent without it first; sent whole again "
+                + asked[0] + " near the player, " + asked[1] + " from the client's own terrain, " + asked[2] + " after waiting; "
+                + partial.size() + " still partial");
+        }
         if (baselineOffered) {
             console("baseline: " + baselineChunks + " chunks coded against the client's own terrain"
                 + (baselineChunks > 0 ? " (avg " + baselineEncodedBytes / baselineChunks + " B)" : "")
@@ -1455,6 +1589,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (paceTask != null) paceTask.cancel(false);
         if (lightTask != null) lightTask.cancel(false);
         if (blockTask != null) blockTask.cancel(false);
+        if (partialTask != null) partialTask.cancel(false);
         if (blocks != null) blocks.clear();
         if (pacer != null) pacer.clear();
         if (chunkHold != null) for (HeldPacket held : chunkHold.takeAll()) {

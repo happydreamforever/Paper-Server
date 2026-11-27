@@ -665,6 +665,55 @@ class NebPipelineTest {
         assertFalse(handler.hasClientTerrain(8, 0));
         assertTrue(handler.hasClientTerrain(16, 0));
     }
+    @Test void aDistantChunkGoesWithoutItsHiddenTerrainAndFollowsWholeWhenThePlayerComesNear() throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        when(world.getMinY()).thenReturn(-64);
+        when(listener.player.getY()).thenReturn(200.0);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, false, false, new NebPaperConnection.Extras(false, false, false, false, 0, 0, 2));
+        List<Long> asked = new ArrayList<>();
+        handler.resend(asked::addAll);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        var support = ChunkCodecSupport.get();
+        byte[] snapshot = codecFixture();
+        long position = ((long) 0 << 32) | 5;
+        try (var client = new NebCompression()) {
+            // Next to the player a chunk goes whole.
+            channel.writeOutbound(encodedChunk(1, 1, snapshot));
+            byte[] whole = rebuilt(entries(client, flushBatch()));
+            assertEquals(snapshot.length, whole.length);
+            byte[] surface = support.surfaceOnly(whole, net.solecraft.networkcompression.chunkcodec.NmsTerrain.get(), -64, Integer.MAX_VALUE);
+            assertNotNull(surface, "the fixture has hidden terrain");
+            channel.writeOutbound(encodedChunk(5, 0, snapshot));
+            assertArrayEquals(surface, rebuilt(entries(client, flushBatch())));
+            assertTrue(asked.isEmpty());
+            when(listener.player.getX()).thenReturn(70.0);
+            channel.advanceTimeBy(100, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertEquals(List.of(position), asked);
+            // What the server then sends goes whole, even before the player is next to it.
+            when(listener.player.getX()).thenReturn(0.0);
+            channel.writeOutbound(encodedChunk(5, 0, snapshot));
+            assertArrayEquals(whole, rebuilt(entries(client, flushBatch())));
+        }
+    }
+    /** The body a client rebuilds from the batch's one coded chunk. */
+    private static byte[] rebuilt(List<Entry> sent) {
+        assertEquals(List.of("neb:chunk_v2"), sent.stream().map(Entry::type).toList());
+        var frame = new FriendlyByteBuf(Unpooled.wrappedBuffer(sent.getFirst().body()));
+        try {
+            frame.readVarInt(); frame.readVarInt();
+            int hash = frame.readInt(), minY = frame.readByte() * 16;
+            byte[] coded = new byte[frame.readableBytes()]; frame.readBytes(coded);
+            byte[] body = ChunkCodecSupport.get().decode(coded, minY);
+            assertEquals((int) (NebPaperConnection.snapshotHash(body) >>> 32), hash);
+            return body;
+        } finally { frame.release(); }
+    }
     @Test void changesOfFarBlocksAreGatheredAndNearOnesSentAtOnce() throws Exception {
         drainOutbound();
         channel.pipeline().remove(NebPaperConnection.NAME);

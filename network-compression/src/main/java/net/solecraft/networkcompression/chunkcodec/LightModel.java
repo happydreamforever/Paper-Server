@@ -147,7 +147,7 @@ final class LightModel {
         return false;
     }
 
-    private static void skipNbt(ChunkBodyCodec.Reader r) {
+    static void skipNbt(ChunkBodyCodec.Reader r) {
         int type = r.u8();
         if (type != 0) skipPayload(r, type, 0);
     }
