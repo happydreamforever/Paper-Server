@@ -227,6 +227,28 @@ class ChunkBodyCodecTest {
         }
     }
 
+    @Test void identicalBlockShareCountsEveryDifferingCell() {
+        int tested = 0;
+        for (byte[] body : fixtures) {
+            assertEquals(1.0, ChunkCodecSupport.identicalBlockShare(body, body));
+            if (TestTerrain.changeableCells(body) < 5000) continue; // too few paletted sections to change
+            tested++;
+            int cells = TestTerrain.cells(body);
+            for (int changed : new int[] {1, 983, 984, 5000}) {
+                byte[] other = TestTerrain.withBlocksChanged(body, changed);
+                double share = ChunkCodecSupport.identicalBlockShare(body, other);
+                assertEquals((cells - changed) / (double) cells, share, 1e-12);
+                assertEquals(share, ChunkCodecSupport.identicalBlockShare(other, body), "symmetric");
+            }
+            // Light and block entities do not count; another serialization of the same blocks is identical.
+            assertEquals(1.0, ChunkCodecSupport.identicalBlockShare(body, codec.canonical(body)));
+        }
+        assertTrue(tested * 2 >= fixtures.size(), "most fixtures can be changed: " + tested + " of " + fixtures.size());
+        byte[] body = fixtures.getFirst();
+        assertEquals(-1, ChunkCodecSupport.identicalBlockShare(body, new byte[] {1, 2, 3}));
+        assertEquals(-1, ChunkCodecSupport.identicalBlockShare(new byte[0], body));
+    }
+
     @Test void nonCanonicalAndMalformedBodiesFallBack() {
         assertNull(codec.encode(new byte[] {1, 2, 3}, MIN_Y));
         assertNull(codec.encodeVerified(new byte[0], MIN_Y));

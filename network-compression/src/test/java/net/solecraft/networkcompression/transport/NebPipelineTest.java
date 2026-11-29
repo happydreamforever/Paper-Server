@@ -640,6 +640,85 @@ class NebPipelineTest {
             assertEquals(List.of("neb:chunk_v2", "minecraft:block_update"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         }
     }
+    /**
+     * Sends a real chunk that the client and the server predict as {@code predicted}, with the given accepted
+     * share, and returns what the client rebuilds from the frame (checked against the frame's hash).
+     */
+    private byte[] predictedChunkAsRebuilt(double acceptPercent, byte[] real, byte[] predicted) throws Exception {
+        try (var client = new NebCompression()) { return predictedChunkAsRebuilt(client, acceptPercent, real, predicted); }
+    }
+    private byte[] predictedChunkAsRebuilt(NebCompression client, double acceptPercent, byte[] real, byte[] predicted) throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        when(world.getMinY()).thenReturn(-64);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, false, false, 0, 0, 0, acceptPercent));
+        byte[] print = ChunkCodecSupport.fingerprint(predicted);
+        long chunk = ((long) 0 << 32) | 5;
+        handler.predictedChunk((minY, position) -> minY == -64 && position == chunk
+            ? new net.solecraft.networkcompression.baseline.BaselineWorld.Chunk(predicted, print) : null);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        // The client generated the same terrain as the server's prediction.
+        byte[] report = new BaselineReport(new long[] {0}, new long[] {0}, List.of(new BaselineReport.Chunk(5, 0, print))).write();
+        receive("neb:baseline_ready", out -> out.writeBytes(report));
+        channel.runPendingTasks();
+        drainOutbound();
+        channel.writeOutbound(encodedChunk(5, 0, real));
+        List<Entry> entries = entries(client, flushBatch());
+        assertEquals(List.of("neb:chunk_v2"), entries.stream().map(Entry::type).toList());
+        var frame = new FriendlyByteBuf(Unpooled.wrappedBuffer(entries.getFirst().body()));
+        try {
+            assertEquals(10, frame.readVarInt()); assertEquals(0, frame.readVarInt()); // zigzag 5 and 0
+            int hash = frame.readInt();
+            int minY = frame.readByte() * 16;
+            byte[] coded = new byte[frame.readableBytes()]; frame.readBytes(coded);
+            byte[] rebuilt = ChunkCodecSupport.get().decode(coded, minY, predicted);
+            assertEquals((int) (NebPaperConnection.snapshotHash(rebuilt) >>> 32), hash, "the client's check passes");
+            return rebuilt;
+        } finally { frame.release(); }
+    }
+    @Test void aPredictedChunkCloseEnoughIsLeftAsTheClientGeneratedItAndOtherwiseCorrected() throws Exception {
+        var support = ChunkCodecSupport.get();
+        byte[] real = support.canonical(codecFixture());
+        int cells = net.solecraft.networkcompression.chunkcodec.TestTerrain.cells(real);
+        byte[] close = support.canonical(net.solecraft.networkcompression.chunkcodec.TestTerrain.withBlocksChanged(real, cells / 100));
+        byte[] far = support.canonical(net.solecraft.networkcompression.chunkcodec.TestTerrain.withBlocksChanged(real, cells / 100 + 1));
+        assertTrue(ChunkCodecSupport.identicalBlockShare(real, close) >= 0.99);
+        assertTrue(ChunkCodecSupport.identicalBlockShare(real, far) < 0.99);
+
+        // At 99 % the client keeps its own terrain: nothing but the reference to it is sent.
+        assertArrayEquals(close, predictedChunkAsRebuilt(99, real, close));
+        // One block more than 1 % different: corrected to the real chunk.
+        assertArrayEquals(real, predictedChunkAsRebuilt(99, real, far));
+        // 100 sends only exact terrain, however close the prediction.
+        assertArrayEquals(real, predictedChunkAsRebuilt(100, real, close));
+        // Even an identical prediction rebuilds the real chunk (it is the same body).
+        assertArrayEquals(real, predictedChunkAsRebuilt(99, real, real));
+    }
+    @Test void anAcceptedPredictionTheClientCannotRebuildIsRecoveredExactly() throws Exception {
+        var support = ChunkCodecSupport.get();
+        byte[] real = support.canonical(codecFixture());
+        byte[] close = support.canonical(net.solecraft.networkcompression.chunkcodec.TestTerrain.withBlocksChanged(real, 10));
+        try (var client = new NebCompression()) { // one stream per connection: both batches go through it
+            assertArrayEquals(close, predictedChunkAsRebuilt(client, 99, real, close));
+            // The client's terrain did not match after all: it asks again and gets the exact chunk, without prediction.
+            receive("neb:chunk_request", out -> { out.writeInt(5); out.writeInt(0); });
+            channel.writeOutbound(encodedChunk(5, 0, real));
+            List<Entry> entries = entries(client, flushBatch());
+            assertEquals(List.of("neb:chunk_v2"), entries.stream().map(Entry::type).toList());
+            var frame = new FriendlyByteBuf(Unpooled.wrappedBuffer(entries.getFirst().body()));
+            try {
+                frame.readVarInt(); frame.readVarInt(); int hash = frame.readInt(); int minY = frame.readByte() * 16;
+                byte[] coded = new byte[frame.readableBytes()]; frame.readBytes(coded);
+                byte[] rebuilt = support.decode(coded, minY); // coded without any prediction
+                assertArrayEquals(real, rebuilt);
+                assertEquals((int) (NebPaperConnection.snapshotHash(rebuilt) >>> 32), hash);
+            } finally { frame.release(); }
+        }
+    }
     @Test void aRegionTheServerSeesDifferentlyIsDisputedOnce() throws Exception {
         drainOutbound();
         channel.pipeline().remove(NebPaperConnection.NAME);

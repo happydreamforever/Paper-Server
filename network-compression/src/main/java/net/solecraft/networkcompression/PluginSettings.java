@@ -12,8 +12,11 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean debugFileLogging, int debugSummarySeconds, boolean debugChunkDetails,
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
                              boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
-                             long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond) {
-    public static final int CONFIG_VERSION = 9;
+                             long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond,
+                             double acceptPredictedPercent) {
+    public static final int CONFIG_VERSION = 10;
+    /** Template value of {@code transport.accept-predicted-terrain-percent}; 100 sends only exact terrain. */
+    public static final double DEFAULT_ACCEPT_PREDICTED_PERCENT = 99.0;
     /** From this version on, the settings that make terrain appear later are off unless chosen again. */
     private static final int NO_TERRAIN_DELAY_VERSION = 8;
     /** Batch window written by 1.2.0's template; older files keep whatever value they had. */
@@ -50,7 +53,13 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                 ? clamp(config.getInt("transport.prediction-store-max-mb", 8000), 0, 1_000_000) * MB : 0,
             clamp(config.getInt("transport.block-batch-ms", 500), 0, 2000),
             config.getBoolean("transport.underground-later", true)
-                ? clamp(config.getInt("transport.underground-chunks-per-second", 2), 1, 20) : 0);
+                ? clamp(config.getInt("transport.underground-chunks-per-second", 2), 1, 20) : 0,
+            acceptPredicted(config.getDouble("transport.accept-predicted-terrain-percent", DEFAULT_ACCEPT_PREDICTED_PERCENT)));
+    }
+
+    /** 0-100; anything that is not a number sends only exact terrain. */
+    private static double acceptPredicted(double percent) {
+        return Double.isNaN(percent) ? 100 : Math.max(0, Math.min(100, percent));
     }
 
     /** True for files written by plugin 1.0.x, which had no {@code config-version}. */
@@ -85,6 +94,10 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         if (!stored.contains("transport.chunk-codec", true)) {
             notes.add("transport.chunk-codec = " + target.getBoolean("transport.chunk-codec")
                 + " (new: new terrain is sent in a compact lossless block-state coding to clients that support it)");
+        }
+        if (!stored.contains("transport.accept-predicted-terrain-percent", true)) {
+            notes.add("transport.accept-predicted-terrain-percent = " + target.getDouble("transport.accept-predicted-terrain-percent")
+                + " (new: a predicted chunk at least this % identical to the real one is left as the client generated it; 100 = exact)");
         }
         int batch = target.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS);
         if (batch < RECOMMENDED_BATCH_WAIT_MS) {

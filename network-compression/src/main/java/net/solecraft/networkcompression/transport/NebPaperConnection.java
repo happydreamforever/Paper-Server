@@ -60,7 +60,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     public static final String IMPLICIT_CACHE_CAPABILITY = "neb:implicit_cache_v1";
     /** Later client abilities, decided at install time from the client's advertisement and config. */
     public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
-                         int blockBatchMillis, int hiddenChunksPerSecond) {
+                         int blockBatchMillis, int hiddenChunksPerSecond, double acceptPredictedPercent) {
+        /** Only exact terrain: a chunk the client predicts is corrected in every block. */
+        public static final double EXACT = 100;
         public static final Extras NONE = new Extras(false, false, false, false);
         /** Without gathering: every light update is sent as a batch of its own, and every block change at once. */
         public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities) {
@@ -73,10 +75,15 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                       int blockBatchMillis) {
             this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, 0);
         }
+        public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
+                      int blockBatchMillis, int hiddenChunksPerSecond) {
+            this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, hiddenChunksPerSecond, EXACT);
+        }
         public Extras {
             lightBatchMillis = Math.max(0, Math.min(2000, lightBatchMillis));
             blockBatchMillis = Math.max(0, Math.min(2000, blockBatchMillis));
             hiddenChunksPerSecond = Math.max(0, Math.min(20, hiddenChunksPerSecond));
+            acceptPredictedPercent = Double.isNaN(acceptPredictedPercent) ? EXACT : Math.max(0, Math.min(EXACT, acceptPredictedPercent));
         }
     }
     /** Changes of blocks no farther than this from the player, in every direction, are never kept waiting. */
@@ -223,9 +230,25 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         return baseline == null ? null : baseline.digest(region);
     };
     void serverDigest(java.util.function.LongFunction<Long> digest) { serverDigest = digest; }
+    /** The server's predicted chunk (minimum build height, position), or null when it has none for that world height. */
+    private java.util.function.BiFunction<Integer, Long, net.solecraft.networkcompression.baseline.BaselineWorld.Chunk> predictedChunk = (minY, position) -> {
+        var baseline = net.solecraft.networkcompression.baseline.BaselineWorld.get();
+        return baseline == null || baseline.minY() != minY ? null : baseline.chunk((int) (long) position, (int) (position >> 32));
+    };
+    void predictedChunk(java.util.function.BiFunction<Integer, Long, net.solecraft.networkcompression.baseline.BaselineWorld.Chunk> chunk) {
+        predictedChunk = chunk;
+    }
     private MoveCodec moves;
     private boolean implicitCache;
     private long baselineChunks, baselineEncodedBytes, plainCodedChunks, plainCodedBytes, differingSections;
+    /**
+     * A predicted chunk whose blocks are at least this share (0-1) identical to the real chunk is sent as the
+     * client's own terrain, without corrections; 1 sends only exact terrain.
+     */
+    private double acceptPredictedShare = 1;
+    /** Chunks sent as the client's own terrain, and the share of their blocks left different from the real world. */
+    private long acceptedChunks;
+    private double acceptedDifferingShare;
     public boolean baselineOffered() { return baselineOffered; }
     private long inlineFramesSent;
     private final EntitySyncDeltaCodec entitySyncCodec = new EntitySyncDeltaCodec();
@@ -320,6 +343,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (handler.baselineOffered && extras.waitForTerrain()) handler.chunkHold = new ChunkHold<>();
         if (inlineCapable && extras.hiddenChunksPerSecond() > 0) handler.partial = new PartialChunks(extras.hiddenChunksPerSecond());
         if (inlineCapable && extras.paceEntities()) handler.pacer = new EntityPacer();
+        handler.acceptPredictedShare = extras.acceptPredictedPercent() / Extras.EXACT;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
             if (!channel.isActive()) return;
@@ -903,6 +927,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         return true;
     }
     private static long position(int x, int z) { return ((long) z << 32) | (x & 0xffffffffL); }
+    private static String percent(double share) { return String.format(java.util.Locale.ROOT, "%.2f%%", share * 100); }
     /** A new overworld chunk, away from the player, that is neither stored by the client nor predictable yet. */
     private boolean worthWaiting(long position, ByteBuf packetBody) {
         if (transitioning || passingBundle || world.dimension() != net.minecraft.world.level.Level.OVERWORLD
@@ -1097,10 +1122,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         int minY = world.getMinY();
         byte[] encoded = null;
         boolean usedBaseline = false;
-        var baselineWorld = baselineOffered && !retry && world.dimension() == net.minecraft.world.level.Level.OVERWORLD
-            ? net.solecraft.networkcompression.baseline.BaselineWorld.get() : null;
-        if (baselineWorld != null && baselineWorld.minY() == minY && clientHas(position)) {
-            var baseline = baselineWorld.chunk(x, z);
+        // What the client will hold: the real chunk, or its own terrain when that is close enough to it.
+        byte[] body = snapshot;
+        long bodyHash = hash;
+        double acceptedShare = -1;
+        if (baselineOffered && !retry && world.dimension() == net.minecraft.world.level.Level.OVERWORLD && clientHas(position)) {
+            var baseline = predictedChunk.apply(minY, position);
             byte[] theirs = baseline == null ? null : clientTerrain.get(position);
             if (baseline != null && theirs == null) {
                 // The client vouched for the whole region: with the same digest it holds the same block terrain.
@@ -1110,7 +1137,22 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             if (theirs != null) {
                 // Only parts the client holds identically may be referred to; a wrong one forces a second, full send.
                 long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(), theirs);
-                if (use != 0) {
+                if (use != 0 && acceptPredictedShare < 1) {
+                    // Close enough: the client keeps the terrain it generated, block entities and light included, and
+                    // the server sends only where the client's copy differs from its own (usually nothing).
+                    double share = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.identicalBlockShare(snapshot, baseline.body());
+                    if (share >= acceptPredictedShare) {
+                        try { encoded = support.encodeWithBaseline(baseline.body(), minY, baseline.body(), use); }
+                        catch (RuntimeException failure) { encoded = null; }
+                        if (encoded != null) {
+                            body = baseline.body();
+                            bodyHash = snapshotHash(body);
+                            acceptedShare = share;
+                            usedBaseline = true;
+                        }
+                    }
+                }
+                if (use != 0 && encoded == null) {
                     try { encoded = support.encodeWithBaseline(snapshot, minY, baseline.body(), use); }
                     catch (RuntimeException failure) { encoded = null; }
                     usedBaseline = encoded != null;
@@ -1125,27 +1167,35 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (encoded == null) return false;
         if (usedBaseline) { baselineChunks++; baselineEncodedBytes += encoded.length; }
         else { plainCodedChunks++; plainCodedBytes += encoded.length; }
+        if (acceptedShare >= 0) {
+            acceptedChunks++; acceptedDifferingShare += 1 - acceptedShare;
+            // The client holds this chunk's own light, so later light differences are taken from it.
+            if (lightState != null) lightState.chunk(position, body);
+        }
         final int sentLength = encoded.length; final boolean sentBaseline = usedBaseline;
+        final long sentHash = bodyHash; final double sentShare = acceptedShare;
         FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(encoded.length + 32));
         byte[] bytes;
         try {
             // Zigzag coordinates, half the content hash (the client checks the rebuilt body against it) and
             // the minimum build height in sections.
             frame.writeVarInt((x << 1) ^ (x >> 31)); frame.writeVarInt((z << 1) ^ (z >> 31));
-            frame.writeInt((int) (hash >>> 32));
+            frame.writeInt((int) (bodyHash >>> 32));
             frame.writeByte(minY >> 4);
             frame.writeBytes(encoded);
             bytes = new byte[frame.readableBytes()]; frame.readBytes(bytes);
         } finally { frame.release(); }
-        references.put(position, new Reference(world, hash, usedBaseline)); // lets neb:chunk_request recover it
-        if (implicitCache) remember(hash);
+        // A predicted chunk the client cannot rebuild is recovered with the exact one (neb:chunk_request).
+        references.put(position, new Reference(world, bodyHash, usedBaseline)); // lets neb:chunk_request recover it
+        if (implicitCache) remember(bodyHash);
         inlineFramesSent++;
         enqueue("neb:chunk_v2", bytes, promise);
         codecChunks++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_codec", false, out -> {
-            out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(hash, 16));
+            out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(sentHash, 16));
             out.addProperty("body_bytes", snapshot.length); out.addProperty("encoded_bytes", sentLength); out.addProperty("baseline", sentBaseline);
+            if (sentShare >= 0) out.addProperty("accepted_identical_share", sentShare);
         });
         return true;
     }
@@ -1583,6 +1633,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 + ", " + plainCodedChunks + " coded without it"
                 + (plainCodedChunks > 0 ? " (avg " + plainCodedBytes / plainCodedChunks + " B)" : "")
                 + ", " + differingSections + " sections differed on the client"
+                + (acceptPredictedShare < 1 ? ", " + acceptedChunks + " sent as the client's own terrain (at least "
+                    + percent(acceptPredictedShare) + " of blocks identical"
+                    + (acceptedChunks > 0 ? ", avg " + percent(acceptedDifferingShare / acceptedChunks) + " left different" : "") + ")" : "")
                 + ", " + rebuildFailures + " could not be rebuilt and were sent again"
                 + (chunkHold != null ? ", " + chunkHold.released + " waited for it and " + chunkHold.timedOut + " stopped waiting" : "")
                 + ", client held " + heldRegions.size() + " regions at the end, " + regionsDisputed + " regions disputed");

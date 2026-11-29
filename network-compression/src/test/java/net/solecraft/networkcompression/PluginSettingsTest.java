@@ -90,6 +90,38 @@ class PluginSettingsTest {
         assertEquals(3, chosenAgain.getDouble("transport.terrain-chunks-per-second"));
     }
 
+    @Test void predictedTerrainIsAcceptedAtAConfigurableShare() {
+        assertEquals(99.0, PluginSettings.read(new YamlConfiguration()).acceptPredictedPercent());
+        assertEquals(99.0, PluginSettings.read(bundledDefaults()).acceptPredictedPercent());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.accept-predicted-terrain-percent", 99.5);
+        assertEquals(99.5, PluginSettings.read(config).acceptPredictedPercent());
+        config.set("transport.accept-predicted-terrain-percent", 97);
+        assertEquals(97.0, PluginSettings.read(config).acceptPredictedPercent(), "a whole number works too");
+        config.set("transport.accept-predicted-terrain-percent", 150);
+        assertEquals(100.0, PluginSettings.read(config).acceptPredictedPercent());
+        config.set("transport.accept-predicted-terrain-percent", -5);
+        assertEquals(0.0, PluginSettings.read(config).acceptPredictedPercent());
+    }
+
+    @Test void anOlderFileGainsTheAcceptedShareAndKeepsAChosenOne() {
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 9);
+        stored.set("transport.batch-wait-ms", 100);
+        YamlConfiguration target = bundledDefaults();
+        List<String> notes = PluginSettings.migrate(stored, target);
+        assertEquals(99.0, target.getDouble("transport.accept-predicted-terrain-percent"));
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.accept-predicted-terrain-percent = 99.0")), notes.toString());
+        assertEquals(PluginSettings.CONFIG_VERSION, target.getInt("config-version"));
+
+        stored.set("config-version", PluginSettings.CONFIG_VERSION);
+        stored.set("transport.accept-predicted-terrain-percent", 100.0);
+        YamlConfiguration exact = bundledDefaults();
+        List<String> kept = PluginSettings.migrate(stored, exact);
+        assertEquals(100.0, PluginSettings.read(exact).acceptPredictedPercent());
+        assertTrue(kept.stream().noneMatch(note -> note.startsWith("transport.accept-predicted-terrain-percent")));
+    }
+
     @Test void hiddenTerrainFollowsLaterUnlessSwitchedOff() {
         assertEquals(2, PluginSettings.read(new YamlConfiguration()).hiddenChunksPerSecond());
         YamlConfiguration config = new YamlConfiguration();

@@ -114,6 +114,17 @@ headroom covers that), and solecraft.9 clients keep sending the 16,384-entry fil
 The sections below record the protocol history of earlier versions. Their event names now
 appear in the debug files rather than in `logs/latest.log`.
 
+## Accepting predicted terrain (1.20.0)
+
+`transport.accept-predicted-terrain-percent` (config version 10, default `99.0`): before a predicted chunk is
+coded, the server counts the block cells in which the real chunk differs from its prediction
+(`ChunkCodecSupport.identicalBlockShare`). When at least that share is identical, it codes the prediction
+itself against the client's copy, so the client keeps the terrain it generated (blocks, light and block
+entities) and the frame is a few bytes. The frame carries the prediction's hash, so the client's check, its
+terrain cache and the server's light tracking all describe what the client really holds; a client that cannot
+rebuild it asks again (`neb:chunk_request`) and gets the exact chunk. Server only; `100` sends exact terrain.
+See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#accepting-predicted-terrain).
+
 ## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
 
 > **1.5.0 / solecraft.15:** format 4 blends what a chunk has shown so far in the same neighbour context into the shared prior while coding block states (about 5% fewer coded bytes on a held-out seed), and the prior is retrained on 485 chunks from several seeds. A wider neighbourhood context (two below, north-west) was tried and rejected: it fitted the training chunks and gained nothing on a new seed. End-to-end on a fresh map (Paper plus the Fabric client, spectator walk, view distance 6): about 1.75 KB per chunk on the wire, with chunks about 99% of all traffic.

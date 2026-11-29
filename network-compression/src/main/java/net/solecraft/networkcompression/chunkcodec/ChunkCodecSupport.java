@@ -7,6 +7,7 @@ import java.security.MessageDigest;
 import java.util.Arrays;
 import java.util.HexFormat;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
@@ -177,6 +178,27 @@ public final class ChunkCodecSupport {
         out[3] = (byte) (mask >>> 8);
         out[4] = (byte) mask;
         return Arrays.copyOf(out, length);
+    }
+
+    /**
+     * The share (0-1) of block cells, over every section, whose block state is the same in both chunk bodies;
+     * -1 when they cannot be compared (a container that does not unpack, or a different number of sections).
+     */
+    public static double identicalBlockShare(byte[] body, byte[] other) {
+        List<ChunkBodyCodec.Sec> ours, theirs;
+        try {
+            ours = ChunkBodyCodec.parse(body).sections;
+            theirs = ChunkBodyCodec.parse(other).sections;
+        } catch (RuntimeException unreadable) { return -1; }
+        if (ours.size() != theirs.size() || ours.isEmpty()) return -1;
+        long differing = 0;
+        for (int i = 0; i < ours.size(); i++) {
+            int[] a = ours.get(i).cells, b = theirs.get(i).cells;
+            if (a == null || b == null) return -1;
+            for (int cell = 0; cell < ChunkBodyCodec.CELLS; cell++) if (a[cell] != b[cell]) differing++;
+        }
+        long cells = (long) ours.size() * ChunkBodyCodec.CELLS;
+        return (cells - differing) / (double) cells;
     }
 
     /** Which parts of a baseline chunk may be relied on, given both ends' fingerprints. */

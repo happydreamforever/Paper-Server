@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 9
+config-version: 10
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -37,6 +37,12 @@ transport:
   prediction-store: true
   # Most disk space (MB) for those copies; when full, further regions are generated again each time.
   prediction-store-max-mb: 8000
+  # A predicted chunk whose blocks are at least this % identical to the real chunk is left exactly as the client
+  # generated it (blocks, light and block entities), and costs only a few bytes. THE CLIENT THEN SEES SOME BLOCKS
+  # THAT DIFFER FROM THE SERVER'S WORLD (at 99, up to 983 of a chunk's 98,304: mostly leaves, vines, ores and
+  # dripstone); the server stays authoritative, and a block a player changes is sent exactly. 0-100 (decimals
+  # allowed); 100 = only exact terrain. Needs baseline.
+  accept-predicted-terrain-percent: 99.0
   # Let a new chunk wait while the terrain it can be compared with is still being generated (right after a join
   # or a long teleport), where it then costs about a tenth. THE WORLD APPEARS LATER: up to 30 s per chunk,
   # never for the 3x3 around the player. Needs baseline.
