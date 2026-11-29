@@ -82,4 +82,56 @@ class ChunkHoldTest {
         assertEquals(List.of("chunk 16", "chunk 18"), hold.takeAll());
         assertTrue(hold.isEmpty());
     }
+
+    @Test void duringTheJoinWaitEveryChunkWaitsForItsTerrainTheNearestToo() {
+        var hold = new ChunkHold<String>(false);
+        hold.center(10, -10);
+        long wait = 60 * SECOND;
+        hold.joinWait(0, wait);
+        assertTrue(hold.mayWait(at(10, -10), 0), "the player's own chunk waits too");
+        hold.add(at(10, -10), "chunk 10", 0);
+        assertTrue(hold.mayWait(at(16, -10), 0));
+        hold.add(at(16, -10), "chunk 16", 0);
+        hold.append(at(16, -10), "light of 16");
+        // None of the usual limits: neither the first-progress nor the per-chunk time ends it.
+        assertEquals(List.of(), hold.due(ChunkHold.FAR_NANOS + ChunkHold.FIRST_NANOS, position -> false));
+        assertEquals(List.of("chunk 10"), hold.due(40 * SECOND, position -> position == at(10, -10)));
+        assertEquals(List.of(), hold.due(wait - 1, position -> false));
+        assertEquals(-1, hold.joinNanos);
+        // At its end whatever still waits goes.
+        assertEquals(List.of("chunk 16", "light of 16"), hold.due(wait, position -> false));
+        assertEquals(wait, hold.joinNanos);
+        assertEquals(1, hold.joinReleased);
+        assertEquals(1, hold.joinTimedOut);
+        assertTrue(hold.isEmpty());
+    }
+
+    @Test void afterTheJoinWaitChunksWaitOnlyWhenThatIsChosen() {
+        long wait = 60 * SECOND;
+        var only = new ChunkHold<String>(false);
+        only.center(10, -10);
+        only.joinWait(0, wait);
+        assertFalse(only.mayWait(at(16, -10), wait));
+
+        var also = new ChunkHold<String>(true);
+        also.center(10, -10);
+        also.joinWait(0, wait);
+        assertFalse(also.mayWait(at(10, -10), wait), "the nearest chunks are sent at once again");
+        assertTrue(also.mayWait(at(16, -10), wait));
+        also.add(at(16, -10), "chunk 16", wait);
+        // It follows the usual limits, not the end of the join wait.
+        assertEquals(List.of(), also.due(wait + SECOND, position -> false));
+        assertEquals(wait + SECOND, also.joinNanos, "the join wait is over at the first look after its end");
+        assertEquals(List.of("chunk 16"), also.due(wait + ChunkHold.FIRST_NANOS, position -> false));
+        assertEquals(0, also.joinTimedOut);
+    }
+
+    @Test void withoutAJoinWaitNothingWaitsUnlessChosen() {
+        var hold = new ChunkHold<String>(false);
+        hold.center(10, -10);
+        assertFalse(hold.mayWait(at(16, -10), 0));
+        hold.joinWait(0, 0);
+        assertFalse(hold.joining(0));
+        assertFalse(hold.mayWait(at(16, -10), 0));
+    }
 }

@@ -1,6 +1,6 @@
 # Network compression: usage guide
 
-Server plugin **SolecraftNetworkCompression 1.20.0** and client mod **amethyst-neb `1.21.11-2+solecraft.32`**,
+Server plugin **SolecraftNetworkCompression 1.21.0** and client mod **amethyst-neb `1.21.11-2+solecraft.32`**,
 branch `feature/network-bandwidth-optimization` in both repositories. This file is identical in
 Paper-Server and Amethyst-Android. For problems, see the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md).
@@ -23,12 +23,16 @@ Paper-Server and Amethyst-Android. For problems, see the
   sends only how the real chunk differs (about 200 bytes, about 50 in [pre-generated](#pre-generating-the-map)
   terrain). The server generates its own copy of that terrain in the `neb_baseline` world, only where
   clients ask, behind the real world's chunks, and keeps it on disk. The client keeps what it generated
-  too. Terrain is never held back for prediction: a chunk that arrives before both sides are ready is
-  sent whole.
+  too. Apart from the [wait at join](#waiting-at-join), terrain is never held back for prediction: a chunk
+  that arrives before both sides are ready is sent whole.
 - **Close enough is accepted (1.20.0).** A predicted chunk whose blocks are at least 99% identical to the
   real chunk is left as the client generated it and costs only a few bytes; the client then sees a few
   blocks that differ from the server's world. See [accepting predicted terrain](#accepting-predicted-terrain);
   `transport.accept-predicted-terrain-percent: 100` sends only exact terrain.
+- **Waiting at join (1.21.0).** After a join, the server sends the seed first and holds all terrain for up
+  to 60 s while the client generates its own; each chunk then follows as soon as both sides have it, at a
+  fraction of the cost. The player stays on the loading screen meanwhile. See [waiting at join](#waiting-at-join);
+  `transport.join-terrain-wait-seconds: 0` switches it off.
 - **Surface first.** A new chunk away from the player that neither side can predict yet is sent without
   the terrain hidden from above: everything a few blocks below the ground goes as plain rock without light.
   The surface appears as soon as before, at roughly a third to a half of the bytes; the whole chunk
@@ -45,7 +49,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 
 | Side | File | Where it goes | Contains |
 |---|---|---|---|
-| Server | `solecraft-network-compression-1.20.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
+| Server | `solecraft-network-compression-1.21.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
 | Client | `amethyst-neb.jar` | inside the APK; the launcher copies it to `<gameDir>/mods/` | mod + the Fabric API modules it uses + Zstd + LevelDB |
 
 Exactly one file per side. Keep only one `solecraft-network-compression-*.jar` in `plugins/`.
@@ -53,7 +57,7 @@ The APK no longer ships `fabric-api-neb.jar`: on the first launch after upgradin
 renames an old copy to `fabric-api-neb.jar.disabled-by-neb`, unless another installed mod still
 needs Fabric API. Android Zstd natives come from the APK, so update the APK, not just the jar.
 
-**Client versions.** Plugins 1.17.0 to 1.20.0 and solecraft.31 and .32 share one prediction protocol, so
+**Client versions.** Plugins 1.17.0 to 1.21.0 and solecraft.31 and .32 share one prediction protocol, so
 either client works with them; solecraft.32 only unpacks chunks faster. With an older client the connection is still compressed, but chunks are sent plain
 and without prediction. **Check the client version after installing an APK**: the game log must list
 `neb-fabric 1.21.11-2+solecraft.32`, with the Fabric API modules nested under it and no separate
@@ -69,7 +73,7 @@ Gradle calls):
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Result: `network-compression\build\libs\solecraft-network-compression-1.20.0.jar`.
+Result: `network-compression\build\libs\solecraft-network-compression-1.21.0.jar`.
 
 Client, from the Amethyst-Android checkout:
 
@@ -95,7 +99,7 @@ To build and test only the mod: `cd docs\neb-mod` then `.\gradlew.bat test bundl
 
 Old settings are migrated automatically on first start:
 
-- an older server `config.yml` is rewritten as version 10 with new keys added and current comments.
+- an older server `config.yml` is rewritten as version 11 with new keys added and current comments.
   Every value you set is kept, except that a file older than version 8 has
   `transport.near-terrain-first` and `transport.terrain-chunks-per-second` switched off once because they
   make the world appear later (setting them again keeps them); the old file stays as `config.v<N>.yml.bak`, and the console lists what
@@ -126,6 +130,7 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.underground-later` | `true` | Send new terrain [surface first](#surface-first), what lies below the ground later. |
 | `transport.underground-chunks-per-second` | `2` | Chunks per second completed for a player who cannot predict them (1-20); predicted ones follow about seven times as fast. |
 | `transport.accept-predicted-terrain-percent` | `99.0` | A predicted chunk whose blocks are at least this % identical to the real chunk is left as the client generated it (0-100, decimals allowed). **The client then sees some blocks that differ from the server's world.** `100` = only exact terrain. Needs `baseline`. See [accepting predicted terrain](#accepting-predicted-terrain). |
+| `transport.join-terrain-wait-seconds` | `60` | **The player waits on the loading screen.** After a join, once the seed is sent, terrain waits up to this many seconds for the client to generate its own; each chunk is sent as soon as both sides have it, whatever is left when the time is up (0-600; `0` = no wait). Overworld only; needs `baseline`. See [waiting at join](#waiting-at-join). |
 | `transport.near-terrain-first` | `false` | **The world appears later.** A chunk the client does not store waits until both sides hold its terrain: never the 3x3 around the player, at most 30 s. Needs `baseline`. |
 | `transport.pace-far-entities` | `true` | Send movement of entities more than 24 blocks away 2.5 times a second; they move less smoothly at that distance. |
 | `transport.compact-movement` | `true` | Let capable clients write movement packets compactly (positions rounded to under a millionth of a block, rotation to 1/64 degree). Needs `field-codec`. |
@@ -295,6 +300,36 @@ default entity range, desktop client on the server machine; join, teleport into 
 180 s walking at 4.3 blocks/s): 902 of 1,046 predicted chunks were accepted, leaving on average 0.25% of their
 blocks different; predicted chunks cost 210 bytes on average instead of 407; walking used 1.46 KB/s instead of
 1.96 (plain Minecraft: 28.2), and the whole 5-minute session 1.10 MB instead of 1.31. No chunk failed to rebuild.
+
+## Waiting at join
+
+Right after a join the client has not generated any terrain yet, so without a wait the first chunks are sent
+whole (about 1 KB each instead of about 200 bytes), which makes the join the busiest moment of a session. With
+`transport.join-terrain-wait-seconds` (default `60`), the server sends the world seed first and then holds every
+new chunk, the player's own included, together with the packets about it:
+
+- a chunk is sent as soon as the client has reported its own terrain for it and the server holds its copy, so
+  the wait is usually shorter than the setting: on a fast PC the terrain of the player's own chunk was ready
+  after about 17 s;
+- when the time is up, whatever still waits is sent as usual;
+- chunks the client already stores, other dimensions and clients without prediction are not held.
+
+**What players notice:** a longer loading screen on a first visit, about 15-30 s on a fast PC and longer on a
+phone. Minecraft leaves the loading screen by itself after 30 s; a player whose chunks are still held then
+stands in an empty world until they arrive. On a later visit the client's stored terrain is used and nothing
+waits. Teleports later in the session do not wait (that is `near-terrain-first`).
+
+**Console:** `seed sent; terrain waits up to 60 s for the client to generate its own` at join, then
+`join wait over after 60.0 s: N chunks waited for the client's own terrain, A left once it was ready, B when
+the wait ended`. The `baseline:` line at disconnect adds `N waited at join (A until ready, B until the wait ended)`.
+
+Measured on 2026-11-29 with the same seed, route and conditions as [accepting predicted
+terrain](#accepting-predicted-terrain) (accepting at 99%), the join phase given 80 s: all 213 chunks of the join
+waited and every one left once its terrain was ready, none at the end of the wait. Everything up to the teleport
+cost 322 KB instead of 543 KB; the busiest 10 seconds of the session fell from 33.9 KB/s to 16.4 KB/s and the busiest
+second from 94.6 KB/s to 70.5 KB/s. Chunks sent without prediction fell from 480 to 242. The teleport into new
+terrain, which the join wait does not cover, cost the same as before (about 275 KB), and the whole session used
+863 KB instead of 1.10 MB.
 
 ## Pre-generating the map
 
@@ -467,6 +502,8 @@ chunks generated afterwards; the client follows either.
   1.1.x, which keep `20`).
 - `transport.accept-predicted-terrain-percent`: `99.0` trades a few wrong blocks for less traffic; set
   `100` where players must see the exact world.
+- `transport.join-terrain-wait-seconds`: `60` trades a longer first loading screen for about half the join
+  traffic; lower it (or `0`) where players join often on slow phones.
 - Client: `debug.fileLogging` and `debug.packetRecording` false (defaults).
 
 ## Related documents

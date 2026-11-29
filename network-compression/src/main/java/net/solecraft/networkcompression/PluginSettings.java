@@ -13,8 +13,12 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
                              boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
                              long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond,
-                             double acceptPredictedPercent) {
-    public static final int CONFIG_VERSION = 10;
+                             double acceptPredictedPercent, int joinTerrainWaitSeconds) {
+    public static final int CONFIG_VERSION = 11;
+    /** Template value of {@code transport.join-terrain-wait-seconds}; 0 sends terrain from the start. */
+    public static final int DEFAULT_JOIN_TERRAIN_WAIT_SECONDS = 60;
+    /** Longest join wait that may be chosen, in seconds. */
+    public static final int MAX_JOIN_TERRAIN_WAIT_SECONDS = 600;
     /** Template value of {@code transport.accept-predicted-terrain-percent}; 100 sends only exact terrain. */
     public static final double DEFAULT_ACCEPT_PREDICTED_PERCENT = 99.0;
     /** From this version on, the settings that make terrain appear later are off unless chosen again. */
@@ -54,7 +58,8 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             clamp(config.getInt("transport.block-batch-ms", 500), 0, 2000),
             config.getBoolean("transport.underground-later", true)
                 ? clamp(config.getInt("transport.underground-chunks-per-second", 2), 1, 20) : 0,
-            acceptPredicted(config.getDouble("transport.accept-predicted-terrain-percent", DEFAULT_ACCEPT_PREDICTED_PERCENT)));
+            acceptPredicted(config.getDouble("transport.accept-predicted-terrain-percent", DEFAULT_ACCEPT_PREDICTED_PERCENT)),
+            clamp(config.getInt("transport.join-terrain-wait-seconds", DEFAULT_JOIN_TERRAIN_WAIT_SECONDS), 0, MAX_JOIN_TERRAIN_WAIT_SECONDS));
     }
 
     /** 0-100; anything that is not a number sends only exact terrain. */
@@ -98,6 +103,10 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         if (!stored.contains("transport.accept-predicted-terrain-percent", true)) {
             notes.add("transport.accept-predicted-terrain-percent = " + target.getDouble("transport.accept-predicted-terrain-percent")
                 + " (new: a predicted chunk at least this % identical to the real one is left as the client generated it; 100 = exact)");
+        }
+        if (!stored.contains("transport.join-terrain-wait-seconds", true)) {
+            notes.add("transport.join-terrain-wait-seconds = " + target.getInt("transport.join-terrain-wait-seconds")
+                + " (new: after a join, terrain waits up to this long for the client to generate its own; 0 = no wait)");
         }
         int batch = target.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS);
         if (batch < RECOMMENDED_BATCH_WAIT_MS) {

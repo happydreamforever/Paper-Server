@@ -640,6 +640,62 @@ class NebPipelineTest {
             assertEquals(List.of("neb:chunk_v2", "minecraft:block_update"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         }
     }
+    @Test void afterTheSeedTerrainWaitsForTheClientsOwnUntilTheJoinWaitEnds() throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, false, false, 0, 0, 0, 100, 60));
+        long[] now = {0};
+        handler.holdClock(() -> now[0]);
+        handler.serverTerrain(position -> true);
+        handler.baselineSeed(() -> 42L);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        try (var client = new NebCompression()) {
+            assertEquals("neb:baseline_hello", flushBatch().type(), "the seed goes first");
+            channel.writeOutbound(new ClientboundSetChunkCacheCenterPacket(0, 0));
+            channel.writeOutbound(encodedChunk(0, 0, codecFixture()));
+            channel.writeOutbound(encodedChunk(5, 0, codecFixture()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(new BlockPos(3, 70, 2), Blocks.STONE.defaultBlockState()));
+            // No terrain at all, not even the player's own chunk, nor what follows it.
+            assertEquals(List.of("minecraft:set_chunk_cache_center"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            now[0] = TimeUnit.SECONDS.toNanos(40);
+            channel.advanceTimeBy(250, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertNull(flushBatch(), "40 s on, nothing is ready and nothing is sent");
+            // The client has generated the player's chunk: it goes, with its block update.
+            byte[] print = new byte[ChunkCodecSupport.FINGERPRINT_HEAD];
+            byte[] report = new BaselineReport(new long[] {0}, new long[] {0}, List.of(new BaselineReport.Chunk(0, 0, print))).write();
+            receive("neb:baseline_ready", out -> out.writeBytes(report));
+            assertEquals(List.of("neb:chunk_v2", "minecraft:block_update"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // At the end of the wait the rest goes, ready or not.
+            now[0] = TimeUnit.SECONDS.toNanos(60);
+            channel.advanceTimeBy(250, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // Later terrain is sent at once (near-terrain-first is off).
+            channel.writeOutbound(encodedChunk(6, 0, codecFixture()));
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+    }
+    @Test void withoutAJoinWaitTerrainIsSentAtOnce() throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, false, false, 0, 0, 0, 100, 0));
+        handler.baselineSeed(() -> 42L);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        try (var client = new NebCompression()) {
+            assertEquals("neb:baseline_hello", flushBatch().type());
+            channel.writeOutbound(encodedChunk(5, 0, codecFixture()));
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+    }
     /**
      * Sends a real chunk that the client and the server predict as {@code predicted}, with the given accepted
      * share, and returns what the client rebuilds from the frame (checked against the frame's hash).

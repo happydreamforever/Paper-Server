@@ -171,7 +171,9 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             }
             getLogger().info("Baseline terrain prediction on (seed is sent to capable clients); "
                 + (settings.acceptPredictedPercent() >= 100 ? "only exact terrain is sent."
-                    : "predicted chunks at least " + settings.acceptPredictedPercent() + "% identical are left as the client generated them."));
+                    : "predicted chunks at least " + settings.acceptPredictedPercent() + "% identical are left as the client generated them.")
+                + (settings.joinTerrainWaitSeconds() > 0 ? " After a join, terrain waits up to " + settings.joinTerrainWaitSeconds()
+                    + " s for the client to generate its own." : " Terrain is sent from the start of a join."));
             getServer().getScheduler().runTaskTimer(this, this::baselineTick, 20L, 10L);
         });
     }
@@ -223,7 +225,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY),
             settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis(),
             player.getListeningPluginChannels().contains(NebPaperConnection.BLOCK_BATCH_CAPABILITY) ? settings.blockBatchMillis() : 0,
-            settings.hiddenChunksPerSecond(), settings.acceptPredictedPercent());
+            settings.hiddenChunksPerSecond(), settings.acceptPredictedPercent(), settings.joinTerrainWaitSeconds());
         var baseline = BaselineWorld.get();
         if (baselineCapable && baseline != null && player.getWorld().getEnvironment() == org.bukkit.World.Environment.NORMAL) {
             // Copies kept on disk are read while the connection is being set up, ahead of the first chunks.

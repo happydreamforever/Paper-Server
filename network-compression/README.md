@@ -125,6 +125,16 @@ terrain cache and the server's light tracking all describe what the client reall
 rebuild it asks again (`neb:chunk_request`) and gets the exact chunk. Server only; `100` sends exact terrain.
 See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#accepting-predicted-terrain).
 
+## Waiting at join (1.21.0)
+
+`transport.join-terrain-wait-seconds` (config version 11, default `60`, 0-600, `0` = off): when the
+`neb:baseline_hello` (the seed) is sent after activation, `ChunkHold.joinWait` starts. Until it ends, every new
+overworld chunk the client neither stores nor can predict waits in the `ChunkHold`, the 3x3 around the player
+too, with the packets about it, and without the usual per-chunk and stall limits; it is released as soon as the
+client has reported its terrain and the server holds its copy, and whatever still waits is sent at the end.
+After the wait the hold works as before, and only when `near-terrain-first` is on. Server only; no client change.
+See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#waiting-at-join).
+
 ## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
 
 > **1.5.0 / solecraft.15:** format 4 blends what a chunk has shown so far in the same neighbour context into the shared prior while coding block states (about 5% fewer coded bytes on a held-out seed), and the prior is retrained on 485 chunks from several seeds. A wider neighbourhood context (two below, north-west) was tried and rejected: it fitted the training chunks and gained nothing on a new seed. End-to-end on a fresh map (Paper plus the Fabric client, spectator walk, view distance 6): about 1.75 KB per chunk on the wire, with chunks about 99% of all traffic.

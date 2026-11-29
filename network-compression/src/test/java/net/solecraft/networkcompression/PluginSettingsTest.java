@@ -122,6 +122,38 @@ class PluginSettingsTest {
         assertTrue(kept.stream().noneMatch(note -> note.startsWith("transport.accept-predicted-terrain-percent")));
     }
 
+    @Test void terrainWaitsAtJoinForAConfigurableTime() {
+        assertEquals(60, PluginSettings.read(new YamlConfiguration()).joinTerrainWaitSeconds());
+        assertEquals(60, PluginSettings.read(bundledDefaults()).joinTerrainWaitSeconds());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.join-terrain-wait-seconds", 90);
+        assertEquals(90, PluginSettings.read(config).joinTerrainWaitSeconds());
+        config.set("transport.join-terrain-wait-seconds", 0);
+        assertEquals(0, PluginSettings.read(config).joinTerrainWaitSeconds(), "0 switches it off");
+        config.set("transport.join-terrain-wait-seconds", 5000);
+        assertEquals(600, PluginSettings.read(config).joinTerrainWaitSeconds());
+        config.set("transport.join-terrain-wait-seconds", -3);
+        assertEquals(0, PluginSettings.read(config).joinTerrainWaitSeconds());
+    }
+
+    @Test void anOlderFileGainsTheJoinWaitAndKeepsAChosenOne() {
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 10);
+        stored.set("transport.accept-predicted-terrain-percent", 99.0);
+        YamlConfiguration target = bundledDefaults();
+        List<String> notes = PluginSettings.migrate(stored, target);
+        assertEquals(60, target.getInt("transport.join-terrain-wait-seconds"));
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.join-terrain-wait-seconds = 60")), notes.toString());
+        assertEquals(PluginSettings.CONFIG_VERSION, target.getInt("config-version"));
+
+        stored.set("config-version", PluginSettings.CONFIG_VERSION);
+        stored.set("transport.join-terrain-wait-seconds", 0);
+        YamlConfiguration off = bundledDefaults();
+        List<String> kept = PluginSettings.migrate(stored, off);
+        assertEquals(0, PluginSettings.read(off).joinTerrainWaitSeconds());
+        assertTrue(kept.stream().noneMatch(note -> note.startsWith("transport.join-terrain-wait-seconds")));
+    }
+
     @Test void hiddenTerrainFollowsLaterUnlessSwitchedOff() {
         assertEquals(2, PluginSettings.read(new YamlConfiguration()).hiddenChunksPerSecond());
         YamlConfiguration config = new YamlConfiguration();
