@@ -55,6 +55,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         saveDefaultConfig();
         reloadConfig();
         settings = PluginSettings.read(getConfig());
+        PluginSettings.environmentNotes(System::getenv).forEach(getLogger()::info);
         if (settings.debugFileLogging()) {
             debugLog = DebugLog.files(getDataFolder().toPath().resolve("debug"), settings.debugMaxFileBytes());
         }
@@ -173,7 +174,9 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
                 + (settings.acceptPredictedPercent() >= 100 ? "only exact terrain is sent."
                     : "predicted chunks at least " + settings.acceptPredictedPercent() + "% identical are left as the client generated them.")
                 + (settings.joinTerrainWaitSeconds() > 0 ? " After a join, terrain waits up to " + settings.joinTerrainWaitSeconds()
-                    + " s for the client to generate its own." : " Terrain is sent from the start of a join."));
+                    + " s for the client to generate its own" : " Terrain is sent from the start of a join")
+                + (settings.teleportTerrainWaitSeconds() > 0 ? "; after a teleport, up to " + settings.teleportTerrainWaitSeconds() + " s."
+                    : "; and at once after a teleport."));
             getServer().getScheduler().runTaskTimer(this, this::baselineTick, 20L, 10L);
         });
     }
@@ -225,7 +228,8 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             player.getListeningPluginChannels().contains(NebPaperConnection.IMPLICIT_CACHE_CAPABILITY),
             settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis(),
             player.getListeningPluginChannels().contains(NebPaperConnection.BLOCK_BATCH_CAPABILITY) ? settings.blockBatchMillis() : 0,
-            settings.hiddenChunksPerSecond(), settings.acceptPredictedPercent(), settings.joinTerrainWaitSeconds());
+            settings.hiddenChunksPerSecond(), settings.acceptPredictedPercent(), settings.joinTerrainWaitSeconds(),
+            settings.teleportTerrainWaitSeconds());
         var baseline = BaselineWorld.get();
         if (baselineCapable && baseline != null && player.getWorld().getEnvironment() == org.bukkit.World.Environment.NORMAL) {
             // Copies kept on disk are read while the connection is being set up, ahead of the first chunks.

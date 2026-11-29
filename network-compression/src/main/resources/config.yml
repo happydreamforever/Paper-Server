@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 11
+config-version: 12
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -49,6 +49,14 @@ transport:
   # them into an empty world after 30 s), usually 15-30 s on a fast PC, longer on a phone. Terrain the client
   # already stores is sent at once. Overworld only; needs baseline. 0-600; 0 = no wait.
   join-terrain-wait-seconds: 60
+  # The same after a teleport (the player's view moves more than 2 chunks at once: commands, /home, ender pearls
+  # far enough, a respawn in this world): new terrain waits up to this many seconds for both ends to generate it,
+  # and each chunk follows as soon as it is ready. THE PLAYER SEES NO TERRAIN AT THE NEW PLACE MEANWHILE (Minecraft
+  # shows no loading screen after a teleport; the player hangs still in an empty world), usually 10-30 s on a fast PC.
+  # Terrain the client already stores is sent at once. Overworld only; needs baseline. 0-600; 0 = no wait.
+  # Both waits can also be set with the environment variables NETCOMP_JOIN_TERRAIN_WAIT_SECONDS and
+  # NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS, which then take precedence over this file.
+  teleport-terrain-wait-seconds: 30
   # Let a new chunk wait while the terrain it can be compared with is still being generated (right after a join
   # or a long teleport), where it then costs about a tenth. THE WORLD APPEARS LATER: up to 30 s per chunk,
   # never for the 3x3 around the player. Needs baseline.

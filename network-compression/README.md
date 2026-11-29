@@ -135,6 +135,15 @@ client has reported its terrain and the server holds its copy, and whatever stil
 After the wait the hold works as before, and only when `near-terrain-first` is on. Server only; no client change.
 See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#waiting-at-join).
 
+## Waiting after a teleport (1.22.0)
+
+`transport.teleport-terrain-wait-seconds` (config version 12, default `30`, 0-600, `0` = off): when
+`minecraft:set_chunk_cache_center` moves more than `NebPaperConnection.TELEPORT_CHUNKS` (2) chunks at once after
+the seed was sent, `ChunkHold.teleportWait` starts the same wait as at join; a teleport during a wait lengthens it.
+Chunks record the kind of wait they were added in, so join and teleport are counted apart. The environment
+variables `NETCOMP_JOIN_TERRAIN_WAIT_SECONDS` and `NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS` override both keys
+(`PluginSettings.read(config, env)`). See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#waiting-after-a-teleport).
+
 ## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
 
 > **1.5.0 / solecraft.15:** format 4 blends what a chunk has shown so far in the same neighbour context into the shared prior while coding block states (about 5% fewer coded bytes on a held-out seed), and the prior is retrained on 485 chunks from several seeds. A wider neighbourhood context (two below, north-west) was tried and rejected: it fitted the training chunks and gained nothing on a new seed. End-to-end on a fresh map (Paper plus the Fabric client, spectator walk, view distance 6): about 1.75 KB per chunk on the wire, with chunks about 99% of all traffic.

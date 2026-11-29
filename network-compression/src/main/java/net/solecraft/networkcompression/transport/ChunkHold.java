@@ -14,14 +14,15 @@ import java.util.function.LongPredicate;
  * player comes near, or its time is up. When nothing becomes ready any more (a client too slow to keep up),
  * everything is sent and holding pauses for a while.
  *
- * <p>Right after a join the client first gets time to generate its terrain: until {@link #joinWait} ends, every new
- * chunk waits, the nearest ones too, without the limits above, and leaves as soon as its terrain is ready; what
- * still waits at the end is sent then. After that, chunks wait in the way above only when {@code holdAfterJoin}.
+ * <p>Right after a join ({@link #joinWait}) or a teleport ({@link #teleportWait}) both ends first get time to
+ * generate the terrain: until that wait ends, every new chunk waits, the nearest ones too, without the limits
+ * above, and leaves as soon as its terrain is ready; what still waits at the end is sent then. Outside those
+ * waits, chunks wait in the way above only when {@code holdOtherwise}.
  * Positions are packed chunk coordinates (z high, x low); times are nanoseconds. Not thread-safe: the connection's
  * event loop owns it.
  */
 final class ChunkHold<P> {
-    /** Chunks this close to the player never wait. */
+    /** Chunks this close to the player never wait, except during a join or teleport wait. */
     static final int NEAR = 1;
     /** Most chunks held at once; beyond that new ones are sent straight away. */
     static final int MAX_CHUNKS = 1024;
@@ -31,46 +32,69 @@ final class ChunkHold<P> {
     /** Longest time without anything becoming ready: before the first (a joining client is still starting) and after. */
     static final long FIRST_NANOS = 25 * SECOND, STALL_NANOS = 12 * SECOND;
     static final long PAUSE_NANOS = 60 * SECOND;
+    /** Kinds of wait: none (the usual holding), after a join, after a teleport. */
+    static final int USUAL = 0, JOIN = 1, TELEPORT = 2;
 
     private static final class Waiting<P> {
         final long since;
-        /** Added during the join wait: waits for its terrain until that ends, however near. */
-        final boolean join;
+        /** The wait it was added in ({@link #JOIN}, {@link #TELEPORT}), or {@link #USUAL}. */
+        final int kind;
         final List<P> packets = new ArrayList<>(1);
-        Waiting(long since, boolean join) { this.since = since; this.join = join; }
+        Waiting(long since, int kind) { this.since = since; this.kind = kind; }
     }
 
     private final Map<Long, Waiting<P>> waiting = new LinkedHashMap<>();
-    /** Waiting chunks that were added outside the join wait. */
+    /** Waiting chunks that were added outside a join or teleport wait. */
     private int usual;
     private int centerX, centerZ;
     /** The last time a held chunk became ready, or since when chunks have been waiting for the first one. */
     private long progressed, pausedUntil;
     private boolean anyReady, paused;
     long released, timedOut;
-    /** Whether chunks also wait after the join wait (transport.near-terrain-first). */
-    private final boolean holdAfterJoin;
-    private boolean joining;
-    private long joinStarted, joinUntil;
-    /** Chunks that waited during the join wait: left once their terrain was ready, or when it ended. */
-    long joinReleased, joinTimedOut;
-    /** How long the join wait lasted, or -1 while it lasts or when it never began. */
-    long joinNanos = -1;
+    /** Whether chunks also wait outside a join or teleport wait (transport.near-terrain-first). */
+    private final boolean holdOtherwise;
+    /** The wait that lasts, or {@link #USUAL} for none. */
+    private int kind;
+    private long started, until;
+    /** By kind of wait: chunks that left once their terrain was ready, and when the wait ended. */
+    final long[] readyByKind = new long[3], endedByKind = new long[3];
+    /** By kind: waits ended, and their total length. */
+    final long[] waitsByKind = new long[3], nanosByKind = new long[3];
+    /** The last wait that ended: its kind, its length, and its chunks that left once ready and at its end. */
+    int lastKind = USUAL;
+    long lastNanos = -1, lastReady, lastEnded;
+    private long currentReady, currentEnded;
+    /** Waits that have ended so far. */
+    int waitsEnded;
 
     ChunkHold() { this(true); }
 
-    ChunkHold(boolean holdAfterJoin) { this.holdAfterJoin = holdAfterJoin; }
+    ChunkHold(boolean holdOtherwise) { this.holdOtherwise = holdOtherwise; }
 
     /** From now until {@code nanos} later, every new chunk waits for its terrain. Nothing happens for 0 or less. */
-    void joinWait(long now, long nanos) {
+    void joinWait(long now, long nanos) { startWait(JOIN, now, nanos); }
+
+    /** As {@link #joinWait}, after the player was moved far away. A wait that lasts already is lengthened instead. */
+    void teleportWait(long now, long nanos) { startWait(TELEPORT, now, nanos); }
+
+    private void startWait(int next, long now, long nanos) {
         if (nanos <= 0) return;
-        joining = true;
-        joinStarted = now;
-        joinUntil = now + nanos;
+        if (kind != USUAL && !waiting(now)) endWait(now);
+        if (kind != USUAL) {
+            if (until - (now + nanos) < 0) until = now + nanos;
+            return;
+        }
+        kind = next;
+        started = now;
+        until = now + nanos;
+        currentReady = currentEnded = 0;
     }
 
-    /** Whether the join wait still lasts. */
-    boolean joining(long now) { return joining && now - joinUntil < 0; }
+    /** Whether a join or teleport wait lasts. */
+    boolean waiting(long now) { return kind != USUAL && now - until < 0; }
+
+    /** Whether a join or teleport wait has begun and not yet been ended by {@link #due}. */
+    boolean waitOpen() { return kind != USUAL; }
 
     void center(int chunkX, int chunkZ) {
         centerX = chunkX;
@@ -83,22 +107,22 @@ final class ChunkHold<P> {
 
     /** Whether a new chunk at this position may be held at all. */
     boolean mayWait(long position, long now) {
-        if (joining(now)) return waiting.size() < MAX_CHUNKS;
-        if (!holdAfterJoin) return false;
+        if (waiting(now)) return waiting.size() < MAX_CHUNKS;
+        if (!holdOtherwise) return false;
         if (paused && now - pausedUntil < 0) return false;
         paused = false;
         return waiting.size() < MAX_CHUNKS && distance(position) > NEAR;
     }
 
     void add(long position, P packet, long now) {
-        boolean join = joining(now);
-        if (!join && usual == 0) {
+        int in = waiting(now) ? kind : USUAL;
+        if (in == USUAL && usual == 0) {
             progressed = now;
             anyReady = false;
         }
         waiting.computeIfAbsent(position, key -> {
-            if (!join) usual++;
-            return new Waiting<>(now, join);
+            if (in == USUAL) usual++;
+            return new Waiting<>(now, in);
         }).packets.add(packet);
     }
 
@@ -113,7 +137,7 @@ final class ChunkHold<P> {
     List<P> take(long position) {
         Waiting<P> found = waiting.remove(position);
         if (found == null) return List.of();
-        if (!found.join) usual--;
+        if (found.kind == USUAL) usual--;
         return found.packets;
     }
 
@@ -127,15 +151,18 @@ final class ChunkHold<P> {
 
     /** The packets of every chunk to send now, nearest chunk first. */
     List<P> due(long now, LongPredicate ready) {
-        if (joining && !joining(now)) endJoinWait(now);
+        if (kind != USUAL && !waiting(now)) endWait(now);
         if (waiting.isEmpty()) return List.of();
         List<Long> send = new ArrayList<>();
         for (var entry : waiting.entrySet()) {
             long position = entry.getKey();
-            if (entry.getValue().join) {
-                if (ready.test(position)) joinReleased++;
-                else if (!joining) joinTimedOut++;
-                else continue;
+            int in = entry.getValue().kind;
+            if (in != USUAL) {
+                if (kind != USUAL) {
+                    if (!ready.test(position)) continue;
+                    readyByKind[in]++;
+                    currentReady++;
+                } else endedByKind[in]++; // its wait is over: it goes, ready or not
                 send.add(position);
                 continue;
             }
@@ -154,7 +181,7 @@ final class ChunkHold<P> {
         if (usual > 0 && now - progressed >= (anyReady ? STALL_NANOS : FIRST_NANOS)) {
             paused = true;
             pausedUntil = now + PAUSE_NANOS;
-            for (var entry : waiting.entrySet()) if (!entry.getValue().join && !send.contains(entry.getKey())) {
+            for (var entry : waiting.entrySet()) if (entry.getValue().kind == USUAL && !send.contains(entry.getKey())) {
                 send.add(entry.getKey());
                 timedOut++;
             }
@@ -162,11 +189,19 @@ final class ChunkHold<P> {
         return packets(send);
     }
 
-    /** Ends the join wait now; chunks still waiting for it leave at the next {@link #due}. */
-    void endJoinWait(long now) {
-        if (!joining) return;
-        joining = false;
-        joinNanos = now - joinStarted;
+    /** Ends the wait that lasts; the chunks still waiting for it leave at the next {@link #due}. */
+    private void endWait(long now) {
+        long left = 0;
+        for (Waiting<P> chunk : waiting.values()) if (chunk.kind != USUAL) left++;
+        waitsEnded++;
+        waitsByKind[kind]++;
+        nanosByKind[kind] += now - started;
+        lastKind = kind;
+        lastNanos = now - started;
+        lastReady = currentReady;
+        lastEnded = left; // they leave at the next due, ready or not
+
+        kind = USUAL;
     }
 
     private List<P> packets(List<Long> send) {

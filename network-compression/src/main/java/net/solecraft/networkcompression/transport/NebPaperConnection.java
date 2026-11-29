@@ -61,10 +61,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** Later client abilities, decided at install time from the client's advertisement and config. */
     public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
                          int blockBatchMillis, int hiddenChunksPerSecond, double acceptPredictedPercent,
-                         int joinTerrainWaitSeconds) {
+                         int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds) {
         /** Only exact terrain: a chunk the client predicts is corrected in every block. */
         public static final double EXACT = 100;
-        /** Longest join wait that may be chosen, in seconds. */
+        /** Longest join or teleport wait that may be chosen, in seconds. */
         public static final int MAX_JOIN_WAIT_SECONDS = 600;
         public static final Extras NONE = new Extras(false, false, false, false);
         /** Without gathering: every light update is sent as a batch of its own, and every block change at once. */
@@ -88,12 +88,19 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, hiddenChunksPerSecond,
                 acceptPredictedPercent, 0);
         }
+        /** Without a teleport wait. */
+        public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
+                      int blockBatchMillis, int hiddenChunksPerSecond, double acceptPredictedPercent, int joinTerrainWaitSeconds) {
+            this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, hiddenChunksPerSecond,
+                acceptPredictedPercent, joinTerrainWaitSeconds, 0);
+        }
         public Extras {
             lightBatchMillis = Math.max(0, Math.min(2000, lightBatchMillis));
             blockBatchMillis = Math.max(0, Math.min(2000, blockBatchMillis));
             hiddenChunksPerSecond = Math.max(0, Math.min(20, hiddenChunksPerSecond));
             acceptPredictedPercent = Double.isNaN(acceptPredictedPercent) ? EXACT : Math.max(0, Math.min(EXACT, acceptPredictedPercent));
             joinTerrainWaitSeconds = Math.max(0, Math.min(MAX_JOIN_WAIT_SECONDS, joinTerrainWaitSeconds));
+            teleportTerrainWaitSeconds = Math.max(0, Math.min(MAX_JOIN_WAIT_SECONDS, teleportTerrainWaitSeconds));
         }
     }
     /** Changes of blocks no farther than this from the player, in every direction, are never kept waiting. */
@@ -229,7 +236,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private static final long HOLD_CHECK_MS = 250;
     /** How long, once the seed is sent, new terrain waits for the client to generate its own; 0 for not at all. */
     private long joinWaitNanos;
-    private boolean joinWaitReported;
+    /** The same after the view moved farther than {@link #TELEPORT_CHUNKS} at once. */
+    private long teleportWaitNanos;
+    /** The centre of the client's view moves at most this many chunks at once without a teleport. */
+    static final int TELEPORT_CHUNKS = 2;
+    private boolean seedSent, centreKnown;
+    private int centreX, centreZ, waitsReported;
+    private long teleportWaits;
     /** The time held chunks are measured in (nanoseconds). */
     private java.util.function.LongSupplier holdClock = System::nanoTime;
     void holdClock(java.util.function.LongSupplier clock) { holdClock = clock; }
@@ -357,7 +370,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.blockBatchMillis = extras.blockBatchMillis();
         handler.implicitCache = handler.chunkCodec && extras.implicitCache();
         handler.joinWaitNanos = TimeUnit.SECONDS.toNanos(extras.joinTerrainWaitSeconds());
-        if (handler.baselineOffered && (extras.waitForTerrain() || handler.joinWaitNanos > 0)) {
+        handler.teleportWaitNanos = TimeUnit.SECONDS.toNanos(extras.teleportTerrainWaitSeconds());
+        if (handler.baselineOffered && (extras.waitForTerrain() || handler.joinWaitNanos > 0 || handler.teleportWaitNanos > 0)) {
             handler.chunkHold = new ChunkHold<>(extras.waitForTerrain());
         }
         if (inlineCapable && extras.hiddenChunksPerSecond() > 0) handler.partial = new PartialChunks(extras.hiddenChunksPerSecond());
@@ -458,7 +472,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         // The centre of the client's view, also from packets sent before the transport is active.
         if (chunkHold != null && "minecraft:set_chunk_cache_center".equals(type)) {
             FriendlyByteBuf in = new FriendlyByteBuf(copy.duplicate());
-            chunkHold.center(in.readVarInt(), in.readVarInt());
+            viewCentre(in.readVarInt(), in.readVarInt());
         }
         if (chunkHold != null && enabled && !releasingChunks && type != null && holdForTerrain(type, source, copy, promise)) return;
         if (pacer != null && enabled && type != null && EntityPacer.concerns(type) && pace(type, source, copy, promise)) return;
@@ -944,6 +958,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         chunkHold.append(position, new HeldPacket(source, promise));
         return true;
     }
+    /** "N waited (A until ready, B until the wait ended)" for one kind of wait. */
+    private String waited(int kind) {
+        long ready = chunkHold.readyByKind[kind], ended = chunkHold.endedByKind[kind];
+        return (ready + ended) + " waited (" + ready + " until ready, " + ended + " until the wait ended)";
+    }
     private static long position(int x, int z) { return ((long) z << 32) | (x & 0xffffffffL); }
     private static String percent(double share) { return String.format(java.util.Locale.ROOT, "%.2f%%", share * 100); }
     /** A new overworld chunk, away from the player, that is neither stored by the client nor predictable yet. */
@@ -986,22 +1005,23 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             HOLD_CHECK_MS, HOLD_CHECK_MS, TimeUnit.MILLISECONDS);
     }
     private void releaseReadyChunks() {
-        if (closed || chunkHold == null || reconfiguring || chunkHold.isEmpty() && joinWaitReported) return;
+        if (closed || chunkHold == null || reconfiguring || chunkHold.isEmpty() && !chunkHold.waitOpen()) return;
         try {
             List<HeldPacket> due = chunkHold.due(holdClock.getAsLong(), position -> clientHas(position) && serverTerrain.test(position));
             if (!due.isEmpty()) {
                 sendHeld(due);
                 context.flush();
             }
-            if (!joinWaitReported && chunkHold.joinNanos >= 0) {
-                joinWaitReported = true;
-                console(String.format(Locale.ROOT, "join wait over after %.1f s: %d chunks waited for the client's own terrain, "
-                    + "%d left once it was ready, %d when the wait ended", chunkHold.joinNanos / 1e9,
-                    chunkHold.joinReleased + chunkHold.joinTimedOut, chunkHold.joinReleased, chunkHold.joinTimedOut));
-                networkLog("neb_join_wait_over", true, out -> {
-                    out.addProperty("wait_ms", chunkHold.joinNanos / 1_000_000.0);
-                    out.addProperty("released_when_ready", chunkHold.joinReleased);
-                    out.addProperty("sent_at_end", chunkHold.joinTimedOut);
+            if (chunkHold.waitsEnded > waitsReported) {
+                waitsReported = chunkHold.waitsEnded;
+                String what = chunkHold.lastKind == ChunkHold.JOIN ? "join" : "teleport";
+                console(String.format(Locale.ROOT, "%s wait over after %.1f s: %d chunks waited for the client's own terrain, "
+                    + "%d left once it was ready, %d when the wait ended", what, chunkHold.lastNanos / 1e9,
+                    chunkHold.lastReady + chunkHold.lastEnded, chunkHold.lastReady, chunkHold.lastEnded));
+                networkLog("neb_" + what + "_wait_over", true, out -> {
+                    out.addProperty("wait_ms", chunkHold.lastNanos / 1_000_000.0);
+                    out.addProperty("released_when_ready", chunkHold.lastReady);
+                    out.addProperty("sent_at_end", chunkHold.lastEnded);
                 });
             }
         } catch (RuntimeException failure) { fail(failure); }
@@ -1011,16 +1031,33 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
      * wait, the chunks next to the player too.
      */
     private void startJoinWait() {
-        if (chunkHold == null || joinWaitNanos <= 0 || joinWaitReported || chunkHold.joining(holdClock.getAsLong())
-            || world.dimension() != net.minecraft.world.level.Level.OVERWORLD) {
-            joinWaitReported = true;
-            return;
-        }
+        seedSent = true;
+        if (chunkHold == null || joinWaitNanos <= 0 || world.dimension() != net.minecraft.world.level.Level.OVERWORLD) return;
         chunkHold.joinWait(holdClock.getAsLong(), joinWaitNanos);
         scheduleHoldTask();
         console(String.format(Locale.ROOT, "seed sent; terrain waits up to %d s for the client to generate its own",
             TimeUnit.NANOSECONDS.toSeconds(joinWaitNanos)));
         networkLog("neb_join_wait", true, out -> out.addProperty("timeout_ms", TimeUnit.NANOSECONDS.toMillis(joinWaitNanos)));
+    }
+    /**
+     * The centre of the client's view moved: when it jumped farther than walking can take it (a teleport, also one
+     * by a command, a portal back or a respawn in this world), new terrain waits as after a join.
+     */
+    private void viewCentre(int chunkX, int chunkZ) {
+        int jump = centreKnown ? Math.max(Math.abs(chunkX - centreX), Math.abs(chunkZ - centreZ)) : 0;
+        centreKnown = true;
+        centreX = chunkX;
+        centreZ = chunkZ;
+        chunkHold.center(chunkX, chunkZ);
+        if (jump <= TELEPORT_CHUNKS || !seedSent || !enabled || teleportWaitNanos <= 0
+            || world.dimension() != net.minecraft.world.level.Level.OVERWORLD) return;
+        teleportWaits++;
+        chunkHold.teleportWait(holdClock.getAsLong(), teleportWaitNanos);
+        scheduleHoldTask();
+        networkLog("neb_teleport_wait", true, out -> {
+            out.addProperty("timeout_ms", TimeUnit.NANOSECONDS.toMillis(teleportWaitNanos));
+            out.addProperty("chunks_moved", jump);
+        });
     }
     /** Starts at the first chunk-batch boundary; gameplay ordering stays intact.
      * The client must advertise support during configuration, before join. */
@@ -1695,8 +1732,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     + (acceptedChunks > 0 ? ", avg " + percent(acceptedDifferingShare / acceptedChunks) + " left different" : "") + ")" : "")
                 + ", " + rebuildFailures + " could not be rebuilt and were sent again"
                 + (chunkHold != null ? ", " + chunkHold.released + " waited for it and " + chunkHold.timedOut + " stopped waiting" : "")
-                + (chunkHold != null && joinWaitNanos > 0 ? ", " + (chunkHold.joinReleased + chunkHold.joinTimedOut)
-                    + " waited at join (" + chunkHold.joinReleased + " until ready, " + chunkHold.joinTimedOut + " until the wait ended)" : "")
+                + (chunkHold != null && joinWaitNanos > 0 ? ", " + waited(ChunkHold.JOIN) + " at join" : "")
+                + (chunkHold != null && teleportWaitNanos > 0 ? ", " + waited(ChunkHold.TELEPORT) + " after " + teleportWaits
+                    + (teleportWaits == 1 ? " teleport" : " teleports") + (chunkHold.waitsByKind[ChunkHold.TELEPORT] > 0
+                    ? String.format(Locale.ROOT, " (avg wait %.1f s)", chunkHold.nanosByKind[ChunkHold.TELEPORT] / 1e9
+                        / chunkHold.waitsByKind[ChunkHold.TELEPORT]) : "") : "")
                 + ", client held " + heldRegions.size() + " regions at the end, " + regionsDisputed + " regions disputed");
         }
         closed = true; enabled = false;

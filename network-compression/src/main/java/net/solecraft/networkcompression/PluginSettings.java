@@ -2,10 +2,14 @@ package net.solecraft.networkcompression;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.function.UnaryOperator;
 import org.bukkit.configuration.Configuration;
 import org.bukkit.configuration.ConfigurationSection;
 
-/** Typed, bounded view of config.yml, the plugin's only settings source. */
+/**
+ * Typed, bounded view of config.yml. The join and teleport waits can also be set with environment variables
+ * ({@link #JOIN_WAIT_ENV}, {@link #TELEPORT_WAIT_ENV}), which then take precedence over the file.
+ */
 public record PluginSettings(boolean transportEnabled, int batchWaitMillis, boolean earlyTerrainGate,
                              int initialTerrainWaitMillis, boolean compactHeaders, boolean fieldCodec, boolean inlineFrames, boolean chunkCodec,
                              boolean consoleEnabled, int consoleIntervalSeconds, long consoleQuietBelowBytesPerSecond,
@@ -13,8 +17,13 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
                              boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
                              long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond,
-                             double acceptPredictedPercent, int joinTerrainWaitSeconds) {
-    public static final int CONFIG_VERSION = 11;
+                             double acceptPredictedPercent, int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds) {
+    public static final int CONFIG_VERSION = 12;
+    /** Environment variables that override {@code transport.join-terrain-wait-seconds} and the teleport wait. */
+    public static final String JOIN_WAIT_ENV = "NETCOMP_JOIN_TERRAIN_WAIT_SECONDS",
+        TELEPORT_WAIT_ENV = "NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS";
+    /** Template value of {@code transport.teleport-terrain-wait-seconds}; 0 sends terrain at once. */
+    public static final int DEFAULT_TELEPORT_TERRAIN_WAIT_SECONDS = 30;
     /** Template value of {@code transport.join-terrain-wait-seconds}; 0 sends terrain from the start. */
     public static final int DEFAULT_JOIN_TERRAIN_WAIT_SECONDS = 60;
     /** Longest join wait that may be chosen, in seconds. */
@@ -30,7 +39,10 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
     private static final long MB = 1_000_000L;
 
     /** Reads every value, applying the documented limits. Missing keys fall back to the defaults. */
-    public static PluginSettings read(Configuration config) {
+    public static PluginSettings read(Configuration config) { return read(config, System::getenv); }
+
+    /** As {@link #read(Configuration)}, with these environment variables ({@code env} returns null for unset ones). */
+    public static PluginSettings read(Configuration config, UnaryOperator<String> env) {
         return new PluginSettings(
             config.getBoolean("transport.enabled", true),
             clamp(config.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS), 1, 250),
@@ -59,7 +71,35 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             config.getBoolean("transport.underground-later", true)
                 ? clamp(config.getInt("transport.underground-chunks-per-second", 2), 1, 20) : 0,
             acceptPredicted(config.getDouble("transport.accept-predicted-terrain-percent", DEFAULT_ACCEPT_PREDICTED_PERCENT)),
-            clamp(config.getInt("transport.join-terrain-wait-seconds", DEFAULT_JOIN_TERRAIN_WAIT_SECONDS), 0, MAX_JOIN_TERRAIN_WAIT_SECONDS));
+            seconds(env, JOIN_WAIT_ENV, config.getInt("transport.join-terrain-wait-seconds", DEFAULT_JOIN_TERRAIN_WAIT_SECONDS)),
+            seconds(env, TELEPORT_WAIT_ENV,
+                config.getInt("transport.teleport-terrain-wait-seconds", DEFAULT_TELEPORT_TERRAIN_WAIT_SECONDS)));
+    }
+
+    /** A wait in seconds, 0-600: the environment variable when it holds a whole number, else the file's value. */
+    private static int seconds(UnaryOperator<String> env, String variable, int configured) {
+        Integer set = environmentSeconds(env, variable);
+        return clamp(set != null ? set : configured, 0, MAX_JOIN_TERRAIN_WAIT_SECONDS);
+    }
+
+    private static Integer environmentSeconds(UnaryOperator<String> env, String variable) {
+        String value = env.apply(variable);
+        if (value == null || value.isBlank()) return null;
+        try { return Integer.valueOf(value.trim()); }
+        catch (NumberFormatException notANumber) { return null; }
+    }
+
+    /** Startup notes about the environment variables that are set: used, or ignored because they are no number. */
+    public static List<String> environmentNotes(UnaryOperator<String> env) {
+        List<String> notes = new ArrayList<>();
+        for (String variable : List.of(JOIN_WAIT_ENV, TELEPORT_WAIT_ENV)) {
+            String value = env.apply(variable);
+            if (value == null || value.isBlank()) continue;
+            Integer seconds = environmentSeconds(env, variable);
+            notes.add(seconds != null ? variable + "=" + value.trim() + " is used instead of config.yml"
+                : variable + "=" + value.trim() + " is not a whole number of seconds and was ignored");
+        }
+        return notes;
     }
 
     /** 0-100; anything that is not a number sends only exact terrain. */
@@ -107,6 +147,10 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         if (!stored.contains("transport.join-terrain-wait-seconds", true)) {
             notes.add("transport.join-terrain-wait-seconds = " + target.getInt("transport.join-terrain-wait-seconds")
                 + " (new: after a join, terrain waits up to this long for the client to generate its own; 0 = no wait)");
+        }
+        if (!stored.contains("transport.teleport-terrain-wait-seconds", true)) {
+            notes.add("transport.teleport-terrain-wait-seconds = " + target.getInt("transport.teleport-terrain-wait-seconds")
+                + " (new: after a teleport, terrain waits up to this long for both sides to generate it; 0 = no wait)");
         }
         int batch = target.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS);
         if (batch < RECOMMENDED_BATCH_WAIT_MS) {

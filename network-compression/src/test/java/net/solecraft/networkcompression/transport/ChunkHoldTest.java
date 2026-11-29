@@ -97,12 +97,16 @@ class ChunkHoldTest {
         assertEquals(List.of(), hold.due(ChunkHold.FAR_NANOS + ChunkHold.FIRST_NANOS, position -> false));
         assertEquals(List.of("chunk 10"), hold.due(40 * SECOND, position -> position == at(10, -10)));
         assertEquals(List.of(), hold.due(wait - 1, position -> false));
-        assertEquals(-1, hold.joinNanos);
+        assertEquals(0, hold.waitsEnded);
         // At its end whatever still waits goes.
         assertEquals(List.of("chunk 16", "light of 16"), hold.due(wait, position -> false));
-        assertEquals(wait, hold.joinNanos);
-        assertEquals(1, hold.joinReleased);
-        assertEquals(1, hold.joinTimedOut);
+        assertEquals(1, hold.waitsEnded);
+        assertEquals(ChunkHold.JOIN, hold.lastKind);
+        assertEquals(wait, hold.lastNanos);
+        assertEquals(1, hold.lastReady);
+        assertEquals(1, hold.lastEnded);
+        assertEquals(1, hold.readyByKind[ChunkHold.JOIN]);
+        assertEquals(1, hold.endedByKind[ChunkHold.JOIN]);
         assertTrue(hold.isEmpty());
     }
 
@@ -121,9 +125,9 @@ class ChunkHoldTest {
         also.add(at(16, -10), "chunk 16", wait);
         // It follows the usual limits, not the end of the join wait.
         assertEquals(List.of(), also.due(wait + SECOND, position -> false));
-        assertEquals(wait + SECOND, also.joinNanos, "the join wait is over at the first look after its end");
+        assertEquals(wait + SECOND, also.lastNanos, "the join wait is over at the first look after its end");
         assertEquals(List.of("chunk 16"), also.due(wait + ChunkHold.FIRST_NANOS, position -> false));
-        assertEquals(0, also.joinTimedOut);
+        assertEquals(0, also.endedByKind[ChunkHold.JOIN]);
     }
 
     @Test void withoutAJoinWaitNothingWaitsUnlessChosen() {
@@ -131,7 +135,44 @@ class ChunkHoldTest {
         hold.center(10, -10);
         assertFalse(hold.mayWait(at(16, -10), 0));
         hold.joinWait(0, 0);
-        assertFalse(hold.joining(0));
+        hold.teleportWait(0, 0);
+        assertFalse(hold.waiting(0));
         assertFalse(hold.mayWait(at(16, -10), 0));
+    }
+
+    @Test void afterATeleportTerrainWaitsAgainAndIsCountedApart() {
+        var hold = new ChunkHold<String>(false);
+        hold.center(10, -10);
+        hold.joinWait(0, 60 * SECOND);
+        hold.add(at(10, -10), "home", 0);
+        assertEquals(List.of("home"), hold.due(20 * SECOND, position -> true));
+        assertEquals(List.of(), hold.due(60 * SECOND, position -> true));
+        assertFalse(hold.mayWait(at(100, 100), 70 * SECOND));
+        // Teleported far away.
+        long at = 100 * SECOND, wait = 30 * SECOND;
+        hold.center(100, 100);
+        hold.teleportWait(at, wait);
+        assertTrue(hold.mayWait(at(100, 100), at), "the player's new chunk waits");
+        hold.add(at(100, 100), "new 100", at);
+        hold.add(at(104, 100), "new 104", at);
+        assertEquals(List.of(), hold.due(at + 10 * SECOND, position -> false));
+        assertEquals(List.of("new 100"), hold.due(at + 12 * SECOND, position -> position == at(100, 100)));
+        assertEquals(List.of("new 104"), hold.due(at + wait, position -> false));
+        assertEquals(ChunkHold.TELEPORT, hold.lastKind);
+        assertEquals(wait, hold.lastNanos);
+        assertEquals(1, hold.readyByKind[ChunkHold.TELEPORT]);
+        assertEquals(1, hold.endedByKind[ChunkHold.TELEPORT]);
+        assertEquals(1, hold.readyByKind[ChunkHold.JOIN], "the join's count is unchanged");
+        assertEquals(1, hold.waitsByKind[ChunkHold.TELEPORT]);
+    }
+
+    @Test void aTeleportDuringAWaitLengthensIt() {
+        var hold = new ChunkHold<String>(false);
+        hold.teleportWait(0, 30 * SECOND);
+        hold.teleportWait(20 * SECOND, 30 * SECOND);
+        assertTrue(hold.waiting(49 * SECOND));
+        assertFalse(hold.waiting(50 * SECOND));
+        hold.due(50 * SECOND, position -> false);
+        assertEquals(1, hold.waitsEnded);
     }
 }

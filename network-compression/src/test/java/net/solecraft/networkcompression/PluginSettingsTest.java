@@ -154,6 +154,54 @@ class PluginSettingsTest {
         assertTrue(kept.stream().noneMatch(note -> note.startsWith("transport.join-terrain-wait-seconds")));
     }
 
+    @Test void terrainWaitsAfterATeleportForAConfigurableTime() {
+        assertEquals(30, PluginSettings.read(new YamlConfiguration(), name -> null).teleportTerrainWaitSeconds());
+        assertEquals(30, PluginSettings.read(bundledDefaults(), name -> null).teleportTerrainWaitSeconds());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.teleport-terrain-wait-seconds", 45);
+        assertEquals(45, PluginSettings.read(config, name -> null).teleportTerrainWaitSeconds());
+        config.set("transport.teleport-terrain-wait-seconds", 0);
+        assertEquals(0, PluginSettings.read(config, name -> null).teleportTerrainWaitSeconds(), "0 switches it off");
+        config.set("transport.teleport-terrain-wait-seconds", 9999);
+        assertEquals(600, PluginSettings.read(config, name -> null).teleportTerrainWaitSeconds());
+    }
+
+    @Test void environmentVariablesTakePrecedenceOverTheFileForBothWaits() {
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.join-terrain-wait-seconds", 60);
+        config.set("transport.teleport-terrain-wait-seconds", 30);
+        var env = new java.util.HashMap<String, String>();
+        env.put(PluginSettings.JOIN_WAIT_ENV, "90");
+        env.put(PluginSettings.TELEPORT_WAIT_ENV, " 15 ");
+        PluginSettings settings = PluginSettings.read(config, env::get);
+        assertEquals(90, settings.joinTerrainWaitSeconds());
+        assertEquals(15, settings.teleportTerrainWaitSeconds());
+        assertEquals(List.of(PluginSettings.JOIN_WAIT_ENV + "=90 is used instead of config.yml",
+            PluginSettings.TELEPORT_WAIT_ENV + "=15 is used instead of config.yml"), PluginSettings.environmentNotes(env::get));
+        env.put(PluginSettings.TELEPORT_WAIT_ENV, "0");
+        assertEquals(0, PluginSettings.read(config, env::get).teleportTerrainWaitSeconds(), "0 switches it off");
+        env.put(PluginSettings.JOIN_WAIT_ENV, "5000");
+        assertEquals(600, PluginSettings.read(config, env::get).joinTerrainWaitSeconds());
+        // Not a number: the file's value stays, and the console says so.
+        env.put(PluginSettings.TELEPORT_WAIT_ENV, "half a minute");
+        assertEquals(30, PluginSettings.read(config, env::get).teleportTerrainWaitSeconds());
+        assertTrue(PluginSettings.environmentNotes(env::get).contains(
+            PluginSettings.TELEPORT_WAIT_ENV + "=half a minute is not a whole number of seconds and was ignored"));
+        assertEquals(List.of(), PluginSettings.environmentNotes(name -> null));
+    }
+
+    @Test void anOlderFileGainsTheTeleportWait() {
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 11);
+        stored.set("transport.join-terrain-wait-seconds", 60);
+        YamlConfiguration target = bundledDefaults();
+        List<String> notes = PluginSettings.migrate(stored, target);
+        assertEquals(30, target.getInt("transport.teleport-terrain-wait-seconds"));
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.teleport-terrain-wait-seconds = 30")), notes.toString());
+        assertTrue(notes.stream().noneMatch(note -> note.startsWith("transport.join-terrain-wait-seconds")));
+        assertEquals(12, target.getInt("config-version"));
+    }
+
     @Test void hiddenTerrainFollowsLaterUnlessSwitchedOff() {
         assertEquals(2, PluginSettings.read(new YamlConfiguration()).hiddenChunksPerSecond());
         YamlConfiguration config = new YamlConfiguration();

@@ -680,6 +680,56 @@ class NebPipelineTest {
             assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         }
     }
+    @Test void afterATeleportTerrainWaitsForBothEndsUntilTheTeleportWaitEnds() throws Exception {
+        when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, true, true, false, new NebPaperConnection.Extras(false, false, false, false, 0, 0, 0, 100, 0, 30));
+        long[] now = {0};
+        handler.holdClock(() -> now[0]);
+        java.util.Set<Long> serverHas = new java.util.HashSet<>();
+        handler.serverTerrain(serverHas::contains);
+        handler.baselineSeed(() -> 42L);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        try (var client = new NebCompression()) {
+            assertEquals("neb:baseline_hello", flushBatch().type());
+            // No join wait: the first terrain goes at once.
+            channel.writeOutbound(new ClientboundSetChunkCacheCenterPacket(0, 0));
+            channel.writeOutbound(encodedChunk(0, 0, codecFixture()));
+            assertEquals(List.of("minecraft:set_chunk_cache_center", "neb:chunk_v2"),
+                entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // Walking one chunk on is no teleport.
+            channel.writeOutbound(new ClientboundSetChunkCacheCenterPacket(1, 0));
+            channel.writeOutbound(encodedChunk(7, 0, codecFixture()));
+            assertEquals(List.of("minecraft:set_chunk_cache_center", "neb:chunk_v2"),
+                entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // Teleported 99 chunks away: even the player's own new chunk waits.
+            channel.writeOutbound(new ClientboundSetChunkCacheCenterPacket(100, 0));
+            channel.writeOutbound(encodedChunk(100, 0, codecFixture()));
+            channel.writeOutbound(encodedChunk(103, 0, codecFixture()));
+            assertEquals(List.of("minecraft:set_chunk_cache_center"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // The client reports its terrain of both, but the server holds only the first one's copy yet.
+            byte[] print = new byte[ChunkCodecSupport.FINGERPRINT_HEAD];
+            long region = 12; // chunks 96-103, z 0
+            byte[] report = new BaselineReport(new long[] {region}, new long[] {region},
+                List.of(new BaselineReport.Chunk(100, 0, print), new BaselineReport.Chunk(103, 0, print))).write();
+            receive("neb:baseline_ready", out -> out.writeBytes(report));
+            assertNull(flushBatch(), "nothing goes before the server has its copy too");
+            serverHas.add(((long) 0 << 32) | 100);
+            now[0] = TimeUnit.SECONDS.toNanos(12);
+            channel.advanceTimeBy(250, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // After 30 s the other one goes as well.
+            now[0] = TimeUnit.SECONDS.toNanos(30);
+            channel.advanceTimeBy(250, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+        }
+    }
     @Test void withoutAJoinWaitTerrainIsSentAtOnce() throws Exception {
         when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
         drainOutbound();
