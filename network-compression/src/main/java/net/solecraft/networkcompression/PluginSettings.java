@@ -18,14 +18,16 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
                              long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond,
                              double acceptPredictedPercent, int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds) {
-    public static final int CONFIG_VERSION = 12;
+    public static final int CONFIG_VERSION = 13;
     /** Environment variables that override {@code transport.join-terrain-wait-seconds} and the teleport wait. */
     public static final String JOIN_WAIT_ENV = "NETCOMP_JOIN_TERRAIN_WAIT_SECONDS",
         TELEPORT_WAIT_ENV = "NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS";
     /** Template value of {@code transport.teleport-terrain-wait-seconds}; 0 sends terrain at once. */
     public static final int DEFAULT_TELEPORT_TERRAIN_WAIT_SECONDS = 30;
     /** Template value of {@code transport.join-terrain-wait-seconds}; 0 sends terrain from the start. */
-    public static final int DEFAULT_JOIN_TERRAIN_WAIT_SECONDS = 60;
+    public static final int DEFAULT_JOIN_TERRAIN_WAIT_SECONDS = 20;
+    /** The join wait written by the templates of config versions 11 and 12; such files get the new default once. */
+    private static final int OLD_JOIN_TERRAIN_WAIT_SECONDS = 60, SHORTER_JOIN_WAIT_VERSION = 13;
     /** Longest join wait that may be chosen, in seconds. */
     public static final int MAX_JOIN_TERRAIN_WAIT_SECONDS = 600;
     /** Template value of {@code transport.accept-predicted-terrain-percent}; 100 sends only exact terrain. */
@@ -147,6 +149,12 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         if (!stored.contains("transport.join-terrain-wait-seconds", true)) {
             notes.add("transport.join-terrain-wait-seconds = " + target.getInt("transport.join-terrain-wait-seconds")
                 + " (new: after a join, terrain waits up to this long for the client to generate its own; 0 = no wait)");
+        }
+        if (storedVersion(stored) < SHORTER_JOIN_WAIT_VERSION
+                && stored.getInt("transport.join-terrain-wait-seconds", -1) == OLD_JOIN_TERRAIN_WAIT_SECONDS) {
+            target.set("transport.join-terrain-wait-seconds", DEFAULT_JOIN_TERRAIN_WAIT_SECONDS);
+            notes.add("transport.join-terrain-wait-seconds: " + OLD_JOIN_TERRAIN_WAIT_SECONDS + " -> " + DEFAULT_JOIN_TERRAIN_WAIT_SECONDS
+                + " (the old default; phones were disconnected during a 60 s wait. Set it again to keep 60)");
         }
         if (!stored.contains("transport.teleport-terrain-wait-seconds", true)) {
             notes.add("transport.teleport-terrain-wait-seconds = " + target.getInt("transport.teleport-terrain-wait-seconds")

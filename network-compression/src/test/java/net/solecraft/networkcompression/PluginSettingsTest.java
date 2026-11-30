@@ -123,8 +123,8 @@ class PluginSettingsTest {
     }
 
     @Test void terrainWaitsAtJoinForAConfigurableTime() {
-        assertEquals(60, PluginSettings.read(new YamlConfiguration()).joinTerrainWaitSeconds());
-        assertEquals(60, PluginSettings.read(bundledDefaults()).joinTerrainWaitSeconds());
+        assertEquals(20, PluginSettings.read(new YamlConfiguration(), name -> null).joinTerrainWaitSeconds());
+        assertEquals(20, PluginSettings.read(bundledDefaults(), name -> null).joinTerrainWaitSeconds());
         YamlConfiguration config = new YamlConfiguration();
         config.set("transport.join-terrain-wait-seconds", 90);
         assertEquals(90, PluginSettings.read(config).joinTerrainWaitSeconds());
@@ -142,8 +142,8 @@ class PluginSettingsTest {
         stored.set("transport.accept-predicted-terrain-percent", 99.0);
         YamlConfiguration target = bundledDefaults();
         List<String> notes = PluginSettings.migrate(stored, target);
-        assertEquals(60, target.getInt("transport.join-terrain-wait-seconds"));
-        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.join-terrain-wait-seconds = 60")), notes.toString());
+        assertEquals(20, target.getInt("transport.join-terrain-wait-seconds"));
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.join-terrain-wait-seconds = 20")), notes.toString());
         assertEquals(PluginSettings.CONFIG_VERSION, target.getInt("config-version"));
 
         stored.set("config-version", PluginSettings.CONFIG_VERSION);
@@ -198,8 +198,29 @@ class PluginSettingsTest {
         List<String> notes = PluginSettings.migrate(stored, target);
         assertEquals(30, target.getInt("transport.teleport-terrain-wait-seconds"));
         assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.teleport-terrain-wait-seconds = 30")), notes.toString());
-        assertTrue(notes.stream().noneMatch(note -> note.startsWith("transport.join-terrain-wait-seconds")));
-        assertEquals(12, target.getInt("config-version"));
+        assertEquals(PluginSettings.CONFIG_VERSION, target.getInt("config-version"));
+    }
+
+    @Test void theOldSixtySecondJoinWaitBecomesTwentyOnceAndAChosenValueIsKept() {
+        for (int version : new int[] {11, 12}) {
+            YamlConfiguration stored = new YamlConfiguration();
+            stored.set("config-version", version);
+            stored.set("transport.join-terrain-wait-seconds", 60);
+            YamlConfiguration target = bundledDefaults();
+            List<String> notes = PluginSettings.migrate(stored, target);
+            assertEquals(20, target.getInt("transport.join-terrain-wait-seconds"), "version " + version);
+            assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.join-terrain-wait-seconds: 60 -> 20")), notes.toString());
+        }
+        // Any other value, or 60 chosen again in a current file, is kept.
+        for (int[] kept : new int[][] {{12, 45}, {12, 0}, {PluginSettings.CONFIG_VERSION, 60}}) {
+            YamlConfiguration stored = new YamlConfiguration();
+            stored.set("config-version", kept[0]);
+            stored.set("transport.join-terrain-wait-seconds", kept[1]);
+            YamlConfiguration target = bundledDefaults();
+            List<String> notes = PluginSettings.migrate(stored, target);
+            assertEquals(kept[1], target.getInt("transport.join-terrain-wait-seconds"));
+            assertTrue(notes.stream().noneMatch(note -> note.startsWith("transport.join-terrain-wait-seconds")), notes.toString());
+        }
     }
 
     @Test void hiddenTerrainFollowsLaterUnlessSwitchedOff() {

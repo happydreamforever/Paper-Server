@@ -127,13 +127,15 @@ See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#accepting-predicted-terrain
 
 ## Waiting at join (1.21.0)
 
-`transport.join-terrain-wait-seconds` (config version 11, default `60`, 0-600, `0` = off): when the
+`transport.join-terrain-wait-seconds` (config version 11, default `20` since 1.22.1 / config version 13, was `60`; 0-600, `0` = off): when the
 `neb:baseline_hello` (the seed) is sent after activation, `ChunkHold.joinWait` starts. Until it ends, every new
 overworld chunk the client neither stores nor can predict waits in the `ChunkHold`, the 3x3 around the player
 too, with the packets about it, and without the usual per-chunk and stall limits; it is released as soon as the
 client has reported its terrain and the server holds its copy, and whatever still waits is sent at the end.
 After the wait the hold works as before, and only when `near-terrain-first` is on. Server only; no client change.
 See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#waiting-at-join).
+1.22.1: the default is 20 s (60 s got phones disconnected); `PluginSettings.migrate` changes a stored `60` from config
+version 11 or 12 to `20` once and keeps any other value.
 
 ## Waiting after a teleport (1.22.0)
 
