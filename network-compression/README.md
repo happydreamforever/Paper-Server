@@ -146,6 +146,17 @@ Chunks record the kind of wait they were added in, so join and teleport are coun
 variables `NETCOMP_JOIN_TERRAIN_WAIT_SECONDS` and `NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS` override both keys
 (`PluginSettings.read(config, env)`). See [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#waiting-after-a-teleport).
 
+## Chunk coding off the event loop (1.22.2)
+
+`NebPaperConnection.encodeChunk` reads what coding needs on the event loop, codes on a shared pool
+(`neb-chunk-coder-N`, `min(4, cores / 2)` daemon threads, stopped in `onDisable`) and sends the frame back on the
+event loop (`chunkCoded`). While a chunk is in flight, every later `write` waits in `behindChunk` and is replayed in
+order afterwards (with the chunk hold's `releasingChunks` flag it had); keep-alives are not held. A chunk taking more
+than `SLOW_CODING_NANOS` (2 s) pauses the codec for that player for 30 s. Before, a server short of CPU (1-8 s per
+chunk next to an Android emulator) blocked the connection's event loop until the client timed out. Tests run the
+coding in place (`NebPaperConnection.chunkCoder(Runnable::run)`). See
+[the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#a-server-short-of-cpu).
+
 ## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
 
 > **1.5.0 / solecraft.15:** format 4 blends what a chunk has shown so far in the same neighbour context into the shared prior while coding block states (about 5% fewer coded bytes on a held-out seed), and the prior is retrained on 485 chunks from several seeds. A wider neighbourhood context (two below, north-west) was tried and rejected: it fitted the training chunks and gained nothing on a new seed. End-to-end on a fresh map (Paper plus the Fabric client, spectator walk, view distance 6): about 1.75 KB per chunk on the wire, with chunks about 99% of all traffic.

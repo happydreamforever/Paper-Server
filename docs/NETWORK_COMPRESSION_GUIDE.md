@@ -1,6 +1,6 @@
 # Network compression: usage guide
 
-Server plugin **SolecraftNetworkCompression 1.22.1** and client mod **amethyst-neb `1.21.11-2+solecraft.32`**,
+Server plugin **SolecraftNetworkCompression 1.22.2** and client mod **amethyst-neb `1.21.11-2+solecraft.32`**,
 branch `feature/network-bandwidth-optimization` in both repositories. This file is identical in
 Paper-Server and Amethyst-Android. For problems, see the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md).
@@ -33,6 +33,9 @@ Paper-Server and Amethyst-Android. For problems, see the
   to 20 s (60 s before 1.22.1) while the client generates its own; each chunk then follows as soon as both sides have it, at a
   fraction of the cost. The player stays on the loading screen meanwhile. See [waiting at join](#waiting-at-join);
   `transport.join-terrain-wait-seconds: 0` switches it off.
+- **Chunk coding off the network thread (1.22.2).** A chunk is coded on separate threads, so a server short of
+  CPU no longer holds up keep-alives (players were disconnected with "Timed out"). See
+  [a server short of CPU](#a-server-short-of-cpu).
 - **Waiting after a teleport (1.22.0).** The same after a teleport, for up to 30 s
   (`transport.teleport-terrain-wait-seconds`). Both waits can also be set with environment variables.
 - **Surface first.** A new chunk away from the player that neither side can predict yet is sent without
@@ -51,7 +54,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 
 | Side | File | Where it goes | Contains |
 |---|---|---|---|
-| Server | `solecraft-network-compression-1.22.1.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
+| Server | `solecraft-network-compression-1.22.2.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
 | Client | `amethyst-neb.jar` | inside the APK; the launcher copies it to `<gameDir>/mods/` | mod + the Fabric API modules it uses + Zstd + LevelDB |
 
 Exactly one file per side. Keep only one `solecraft-network-compression-*.jar` in `plugins/`.
@@ -59,7 +62,7 @@ The APK no longer ships `fabric-api-neb.jar`: on the first launch after upgradin
 renames an old copy to `fabric-api-neb.jar.disabled-by-neb`, unless another installed mod still
 needs Fabric API. Android Zstd natives come from the APK, so update the APK, not just the jar.
 
-**Client versions.** Plugins 1.17.0 to 1.22.1 and solecraft.31 and .32 share one prediction protocol, so
+**Client versions.** Plugins 1.17.0 to 1.22.2 and solecraft.31 and .32 share one prediction protocol, so
 either client works with them; solecraft.32 only unpacks chunks faster. With an older client the connection is still compressed, but chunks are sent plain
 and without prediction. **Check the client version after installing an APK**: the game log must list
 `neb-fabric 1.21.11-2+solecraft.32`, with the Fabric API modules nested under it and no separate
@@ -75,7 +78,7 @@ Gradle calls):
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Result: `network-compression\build\libs\solecraft-network-compression-1.22.1.jar`.
+Result: `network-compression\build\libs\solecraft-network-compression-1.22.2.jar`.
 
 Client, from the Amethyst-Android checkout:
 
@@ -340,6 +343,27 @@ cost 322 KB instead of 543 KB; the busiest 10 seconds of the session fell from 3
 second from 94.6 KB/s to 70.5 KB/s. Chunks sent without prediction fell from 480 to 242. The teleport into new
 terrain, which the join wait does not cover, cost the same as before (about 275 KB), and the whole session used
 863 KB instead of 1.10 MB.
+
+## A server short of CPU
+
+Coding a chunk takes about 25 ms on an ordinary server. On 2026-11-30 a test server that shared its PC with an Android
+emulator took 1-8 s per chunk. Up to 1.22.1 that work ran on the connection's network thread, so everything else of
+that player waited behind it: keep-alives, the client's packets and the end of the join wait. After a join, the
+player's first chunks were coded one after another for about a minute, the client received nothing for 30 s and
+left with `Timed out`.
+
+From 1.22.2 chunks are coded on up to 4 separate threads (`neb-chunk-coder-N`, half the server's cores). The
+packets written after a chunk wait until it is sent, in order, and keep-alives go ahead of them. When coding one
+chunk takes longer than 2 s, that player's chunks are sent without the terrain codec for the next 30 s (about twice
+the traffic for them) so that a join does not take minutes. The console then says `coding a chunk took 3.2 s, so this
+server is short of CPU; chunks are sent without the terrain codec for the next 30 s`, and at disconnect
+`chunk coding was slow (up to 3.2 s per chunk): N chunks were sent without the terrain codec during P pauses`.
+
+Measured on 2026-11-30 with the server limited to 2 cores shared with 16 busy processes, a client on one core and
+a fresh world: with 1.22.1 the player's console lines stopped for 30 s after the join wait and the join wait was
+reported 16 s late; with 1.22.2 they kept coming every 10 s, the wait was reported on time, all 424 chunks were coded
+and the session used the same traffic (834 KB against 818 KB). Run the server on a machine of its own where you can;
+an emulator or a client on the same PC takes the CPU the server needs.
 
 ## Waiting after a teleport
 

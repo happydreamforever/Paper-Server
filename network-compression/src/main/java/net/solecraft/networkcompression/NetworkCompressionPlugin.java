@@ -367,6 +367,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
         if (pregeneration != null) pregeneration.stop();
         connections.values().forEach(NebPaperConnection::close);
         connections.clear();
+        NebPaperConnection.shutdownCoder();
         BaselineWorld.shutdown();
         if (previousChunkSendRate != null) {
             io.papermc.paper.configuration.GlobalConfiguration.get().chunkLoadingBasic.playerMaxChunkSendRate = previousChunkSendRate;

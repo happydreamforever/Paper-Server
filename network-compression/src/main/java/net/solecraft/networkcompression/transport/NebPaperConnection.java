@@ -306,6 +306,53 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private boolean waitingNotice;
     private final long[] summarySamples = new long[10];
     private record HeldPacket(ByteBuf bytes, ChannelPromise promise) {}
+    /**
+     * Coding a chunk takes tens of milliseconds, and seconds on a server short of CPU: on the event loop it would hold
+     * up everything else of the connection, keep-alives and the client's packets too, until the client times out. It
+     * runs here instead; whatever is written meanwhile waits behind the chunk ({@link #behindChunk}), in order.
+     */
+    private static volatile java.util.concurrent.Executor coder;
+    /** Runs chunk coding in place (tests) or on another executor; null restores the shared threads. */
+    static void chunkCoder(java.util.concurrent.Executor executor) { coder = executor; }
+    private static java.util.concurrent.Executor coder() {
+        java.util.concurrent.Executor current = coder;
+        if (current != null) return current;
+        synchronized (NebPaperConnection.class) {
+            if (coder == null) {
+                int threads = Math.max(1, Math.min(4, Runtime.getRuntime().availableProcessors() / 2));
+                java.util.concurrent.atomic.AtomicInteger made = new java.util.concurrent.atomic.AtomicInteger();
+                coder = java.util.concurrent.Executors.newFixedThreadPool(threads, task -> {
+                    Thread thread = new Thread(task, "neb-chunk-coder-" + made.incrementAndGet());
+                    thread.setDaemon(true);
+                    return thread;
+                });
+            }
+            return coder;
+        }
+    }
+    /** Stops the shared coding threads (plugin disable). */
+    public static void shutdownCoder() {
+        java.util.concurrent.Executor current;
+        synchronized (NebPaperConnection.class) { current = coder; coder = null; }
+        if (current instanceof java.util.concurrent.ExecutorService service) service.shutdownNow();
+    }
+    /** What a chunk is coded from: everything read from the connection's state beforehand. */
+    private record ChunkJob(int x, int z, long position, ServerLevel world, byte[] snapshot, long hash, int minY,
+                            byte[] baseline, long use, double acceptShare, ByteBuf source, ByteBuf packetBody, ChannelPromise promise) {}
+    /** A coded chunk: null {@code encoded} when it goes as it is. {@code nanos}: how long coding took. */
+    private record Coded(byte[] encoded, boolean usedBaseline, byte[] body, long bodyHash, double acceptedShare, long nanos) {}
+    /** Something written while a chunk was being coded; {@code released}: it came from the chunk hold. */
+    private record Behind(Object message, ChannelPromise promise, boolean released) {}
+    private boolean chunkInFlight;
+    private final ArrayDeque<Behind> behindChunk = new ArrayDeque<>();
+    /**
+     * Coding one chunk taking this long (normally 10-50 ms) means the server is badly short of CPU: a join would take
+     * minutes to send coded, so chunks then go uncoded for a while, at about twice the traffic.
+     */
+    static final long SLOW_CODING_NANOS = 2_000_000_000L, CODEC_PAUSE_NANOS = 30_000_000_000L;
+    long slowCodingNanos = SLOW_CODING_NANOS;
+    private boolean codecPaused;
+    private long codecPausedUntil, slowCodingPauses, uncodedWhileSlow, slowestCodingNanos;
     private final ArrayDeque<HeldPacket> initialTerrain = new ArrayDeque<>();
     private boolean earlyCapable, initialGateFinished;
     private int initialTerrainBytes;
@@ -463,6 +510,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
 
     @Override public void write(ChannelHandlerContext ctx, Object message, ChannelPromise promise) throws Exception {
+        // Behind a chunk being coded everything waits, in order, except keep-alives: their order does not matter,
+        // and the client disconnects when they stop.
+        if (chunkInFlight && !isKeepAlive(message)) { behindChunk.addLast(new Behind(message, promise, releasingChunks)); return; }
         if (!(message instanceof ByteBuf source) || reconfiguring) { ctx.write(message, promise); return; }
         ByteBuf copy = source.duplicate();
         String type;
@@ -583,7 +633,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             full++;
             publishTransport();
             recordFullChunk(reason, copy);
-            if (chunkCodec && !passingBundle && encodeChunk(copy, promise)) { source.release(); return; }
+            // Taken: it is coded off the event loop, and sent (coded or as it is) once that is done.
+            if (chunkCodec && !passingBundle && encodeChunk(source, copy, promise)) return;
         }
         if (blocks != null && !passingBundle && gatherBlocks(type, copy)) {
             source.release();
@@ -1194,9 +1245,17 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
      * Sends the chunk as a neb:chunk_v2 frame (x, z, body hash, minimum build height, coded body) when the
      * lossless codec can represent it. The client rebuilds the exact vanilla bytes and checks the hash; a
      * mismatch there takes the normal neb:chunk_request recovery, which sends the ordinary packet.
+     * <p>
+     * What the coding needs is read here, the coding runs on {@link #coder()}, and the frame is sent back on the
+     * event loop ({@link #chunkCoded}); everything written meanwhile waits behind it. True when the chunk was taken:
+     * {@code source} is then released or sent as it is once the coding is done.
      */
-    private boolean encodeChunk(ByteBuf packetBody, ChannelPromise promise) {
+    private boolean encodeChunk(ByteBuf source, ByteBuf packetBody, ChannelPromise promise) {
         if (transitioning || packetBody.readableBytes() <= 8) return false;
+        if (codecPaused) {
+            if (System.nanoTime() - codecPausedUntil < 0) { uncodedWhileSlow++; return false; }
+            codecPaused = false;
+        }
         int start = packetBody.readerIndex(), x = packetBody.getInt(start), z = packetBody.getInt(start + 4);
         final byte[] snapshot = chunkBody(packetBody);
         long hash = snapshotHash(snapshot);
@@ -1207,12 +1266,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         var support = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.get();
         if (support == null) return false;
         int minY = world.getMinY();
-        byte[] encoded = null;
-        boolean usedBaseline = false;
-        // What the client will hold: the real chunk, or its own terrain when that is close enough to it.
-        byte[] body = snapshot;
-        long bodyHash = hash;
-        double acceptedShare = -1;
+        // What the client holds of this chunk, if anything: the parts of the server's copy it may be coded against.
+        byte[] baselineBody = null;
+        long use = 0;
         if (baselineOffered && !retry && world.dimension() == net.minecraft.world.level.Level.OVERWORLD && clientHas(position)) {
             var baseline = predictedChunk.apply(minY, position);
             byte[] theirs = baseline == null ? null : clientTerrain.get(position);
@@ -1223,68 +1279,160 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             }
             if (theirs != null) {
                 // Only parts the client holds identically may be referred to; a wrong one forces a second, full send.
-                long use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(), theirs);
-                if (use != 0 && acceptPredictedShare < 1) {
-                    // Close enough: the client keeps the terrain it generated, block entities and light included, and
-                    // the server sends only where the client's copy differs from its own (usually nothing).
-                    double share = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.identicalBlockShare(snapshot, baseline.body());
-                    if (share >= acceptPredictedShare) {
-                        try { encoded = support.encodeWithBaseline(baseline.body(), minY, baseline.body(), use); }
-                        catch (RuntimeException failure) { encoded = null; }
-                        if (encoded != null) {
-                            body = baseline.body();
-                            bodyHash = snapshotHash(body);
-                            acceptedShare = share;
-                            usedBaseline = true;
-                        }
-                    }
-                }
-                if (use != 0 && encoded == null) {
-                    try { encoded = support.encodeWithBaseline(snapshot, minY, baseline.body(), use); }
-                    catch (RuntimeException failure) { encoded = null; }
-                    usedBaseline = encoded != null;
-                }
+                use = net.solecraft.networkcompression.chunkcodec.ChunkCodecSupport.trusted(baseline.fingerprint(), theirs);
+                baselineBody = baseline.body();
                 differingSections += 24 - Long.bitCount(use & 0xffffffL);
             }
         }
+        ChunkJob job = new ChunkJob(x, z, position, world, snapshot, hash, minY, baselineBody, use, acceptPredictedShare,
+            source, packetBody, promise);
+        chunkInFlight = true;
+        try {
+            java.util.concurrent.CompletableFuture.supplyAsync(() -> code(support, job), coder()).whenComplete((coded, failure) -> {
+                if (context.executor().inEventLoop()) chunkCoded(job, coded, failure);
+                else context.executor().execute(() -> chunkCoded(job, coded, failure));
+            });
+        } catch (java.util.concurrent.RejectedExecutionException stopping) {
+            chunkInFlight = false;
+            return false;
+        }
+        return true;
+    }
+    /** Codes a chunk; any thread. Reads nothing but the job. */
+    private static Coded code(ChunkCodecSupport support, ChunkJob job) {
+        long started = System.nanoTime();
+        byte[] encoded = null, body = job.snapshot();
+        long bodyHash = job.hash();
+        double acceptedShare = -1;
+        boolean usedBaseline = false;
+        if (job.baseline() != null && job.use() != 0) {
+            if (job.acceptShare() < 1) {
+                // Close enough: the client keeps the terrain it generated, block entities and light included, and
+                // the server sends only where the client's copy differs from its own (usually nothing).
+                double share = ChunkCodecSupport.identicalBlockShare(job.snapshot(), job.baseline());
+                if (share >= job.acceptShare()) {
+                    try { encoded = support.encodeWithBaseline(job.baseline(), job.minY(), job.baseline(), job.use()); }
+                    catch (RuntimeException failure) { encoded = null; }
+                    if (encoded != null) {
+                        body = job.baseline();
+                        bodyHash = snapshotHash(body);
+                        acceptedShare = share;
+                        usedBaseline = true;
+                    }
+                }
+            }
+            if (encoded == null) {
+                try { encoded = support.encodeWithBaseline(job.snapshot(), job.minY(), job.baseline(), job.use()); }
+                catch (RuntimeException failure) { encoded = null; }
+                usedBaseline = encoded != null;
+            }
+        }
         if (encoded == null) {
-            try { encoded = support.encode(snapshot, hash, minY); }
-            catch (RuntimeException failure) { return false; }
+            try { encoded = support.encode(job.snapshot(), job.hash(), job.minY()); }
+            catch (RuntimeException failure) { encoded = null; }
         }
-        if (encoded == null) return false;
-        if (usedBaseline) { baselineChunks++; baselineEncodedBytes += encoded.length; }
+        return new Coded(encoded, usedBaseline, body, bodyHash, acceptedShare, System.nanoTime() - started);
+    }
+    /** Event loop: sends a coded chunk (or the chunk as it is), then what waited behind it. */
+    private void chunkCoded(ChunkJob job, Coded coded, Throwable failure) {
+        chunkInFlight = false;
+        if (closed) {
+            job.source().release();
+            job.promise().tryFailure(new ClosedChannelException());
+            replayBehind();
+            return;
+        }
+        try {
+            if (coded != null) codingTook(coded.nanos());
+            if (failure != null || coded == null || coded.encoded() == null) {
+                enqueue(context, "minecraft:level_chunk_with_light", job.packetBody(), job.source(), job.promise());
+            } else {
+                job.source().release();
+                sendCoded(job, coded);
+            }
+        } catch (RuntimeException unexpected) { fail(unexpected); }
+        replayBehind();
+    }
+    /** A chunk took this long to code: when that is too long, the next ones go uncoded for a while. */
+    private void codingTook(long nanos) {
+        slowestCodingNanos = Math.max(slowestCodingNanos, nanos);
+        if (nanos < slowCodingNanos) return;
+        boolean starting = !codecPaused;
+        codecPaused = true;
+        codecPausedUntil = System.nanoTime() + CODEC_PAUSE_NANOS;
+        if (!starting) return;
+        slowCodingPauses++;
+        console(String.format(Locale.ROOT, "coding a chunk took %.1f s, so this server is short of CPU; chunks are sent "
+            + "without the terrain codec for the next %d s", nanos / 1e9, TimeUnit.NANOSECONDS.toSeconds(CODEC_PAUSE_NANOS)));
+        networkLog("neb_codec_paused", true, out -> {
+            out.addProperty("coding_ms", nanos / 1_000_000.0);
+            out.addProperty("pause_ms", TimeUnit.NANOSECONDS.toMillis(CODEC_PAUSE_NANOS));
+        });
+    }
+    private void sendCoded(ChunkJob job, Coded coded) {
+        int x = job.x(), z = job.z();
+        long position = job.position();
+        byte[] encoded = coded.encoded(), snapshot = job.snapshot();
+        if (coded.usedBaseline()) { baselineChunks++; baselineEncodedBytes += encoded.length; }
         else { plainCodedChunks++; plainCodedBytes += encoded.length; }
-        if (acceptedShare >= 0) {
-            acceptedChunks++; acceptedDifferingShare += 1 - acceptedShare;
+        if (coded.acceptedShare() >= 0) {
+            acceptedChunks++; acceptedDifferingShare += 1 - coded.acceptedShare();
             // The client holds this chunk's own light, so later light differences are taken from it.
-            if (lightState != null) lightState.chunk(position, body);
+            if (lightState != null) lightState.chunk(position, coded.body());
         }
-        final int sentLength = encoded.length; final boolean sentBaseline = usedBaseline;
-        final long sentHash = bodyHash; final double sentShare = acceptedShare;
+        final int sentLength = encoded.length; final boolean sentBaseline = coded.usedBaseline();
+        final long sentHash = coded.bodyHash(); final double sentShare = coded.acceptedShare();
         FriendlyByteBuf frame = new FriendlyByteBuf(Unpooled.buffer(encoded.length + 32));
         byte[] bytes;
         try {
             // Zigzag coordinates, half the content hash (the client checks the rebuilt body against it) and
             // the minimum build height in sections.
             frame.writeVarInt((x << 1) ^ (x >> 31)); frame.writeVarInt((z << 1) ^ (z >> 31));
-            frame.writeInt((int) (bodyHash >>> 32));
-            frame.writeByte(minY >> 4);
+            frame.writeInt((int) (sentHash >>> 32));
+            frame.writeByte(job.minY() >> 4);
             frame.writeBytes(encoded);
             bytes = new byte[frame.readableBytes()]; frame.readBytes(bytes);
         } finally { frame.release(); }
         // A predicted chunk the client cannot rebuild is recovered with the exact one (neb:chunk_request).
-        references.put(position, new Reference(world, bodyHash, usedBaseline)); // lets neb:chunk_request recover it
-        if (implicitCache) remember(bodyHash);
+        references.put(position, new Reference(job.world(), sentHash, sentBaseline)); // lets neb:chunk_request recover it
+        if (implicitCache) remember(sentHash);
         inlineFramesSent++;
-        enqueue("neb:chunk_v2", bytes, promise);
+        enqueue("neb:chunk_v2", bytes, job.promise());
         codecChunks++; codecOriginalBytes += snapshot.length; codecEncodedBytes += encoded.length;
         publishTransport();
         if (options.chunkDetails()) networkLog("chunk_codec", false, out -> {
             out.addProperty("chunk_x", x); out.addProperty("chunk_z", z); out.addProperty("hash", Long.toUnsignedString(sentHash, 16));
             out.addProperty("body_bytes", snapshot.length); out.addProperty("encoded_bytes", sentLength); out.addProperty("baseline", sentBaseline);
             if (sentShare >= 0) out.addProperty("accepted_identical_share", sentShare);
+            out.addProperty("coding_ms", coded.nanos() / 1_000_000.0);
         });
-        return true;
+    }
+    /** Writes what waited behind a coded chunk, in order, until the next chunk to code (if any) takes over again. */
+    private void replayBehind() {
+        boolean wrote = false;
+        while (!chunkInFlight && !behindChunk.isEmpty()) {
+            Behind next = behindChunk.removeFirst();
+            if (closed) {
+                io.netty.util.ReferenceCountUtil.release(next.message());
+                next.promise().tryFailure(new ClosedChannelException());
+                continue;
+            }
+            boolean nested = releasingChunks;
+            releasingChunks = next.released();
+            try { write(context, next.message(), next.promise()); wrote = true; }
+            catch (Exception failure) {
+                io.netty.util.ReferenceCountUtil.release(next.message());
+                next.promise().tryFailure(failure);
+                fail(failure);
+            } finally { releasingChunks = nested; }
+        }
+        if (wrote && !closed) context.flush();
+    }
+    /** Whether this outbound message is a keep-alive. */
+    private boolean isKeepAlive(Object message) {
+        if (!(message instanceof ByteBuf bytes) || reconfiguring) return false;
+        try { return "minecraft:keep_alive".equals(outboundTypes.get(VarInt.read(bytes.duplicate()))); }
+        catch (RuntimeException unreadable) { return false; }
     }
     /** The seed of the baseline world, or null when there is none. */
     private java.util.function.Supplier<Long> baselineSeed = () -> {
@@ -1739,6 +1887,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                         / chunkHold.waitsByKind[ChunkHold.TELEPORT]) : "") : "")
                 + ", client held " + heldRegions.size() + " regions at the end, " + regionsDisputed + " regions disputed");
         }
+        if (slowCodingPauses > 0) {
+            console(String.format(Locale.ROOT, "chunk coding was slow (up to %.1f s per chunk): %d chunks were sent without the "
+                + "terrain codec during %d pauses", slowestCodingNanos / 1e9, uncodedWhileSlow, slowCodingPauses));
+        }
         closed = true; enabled = false;
         if (initialTerrainTimeout != null) initialTerrainTimeout.cancel(false);
         while (!initialTerrain.isEmpty()) {
@@ -1755,6 +1907,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (pacer != null) pacer.clear();
         if (chunkHold != null) for (HeldPacket held : chunkHold.takeAll()) {
             held.bytes().release(); held.promise().tryFailure(new ClosedChannelException());
+        }
+        // A chunk still being coded is released when its coding ends (closed by then).
+        while (!behindChunk.isEmpty()) {
+            Behind behind = behindChunk.removeFirst();
+            io.netty.util.ReferenceCountUtil.release(behind.message()); behind.promise().tryFailure(new ClosedChannelException());
         }
         if (flushTask != null) flushTask.cancel(false);
         if (logTask != null) logTask.cancel(false);

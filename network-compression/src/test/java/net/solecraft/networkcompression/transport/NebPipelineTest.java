@@ -43,6 +43,7 @@ class NebPipelineTest {
         NetworkCompressionTestConfiguration.install(RegistryAccess.EMPTY);
     }
     @BeforeEach void setup() throws Exception {
+        NebPaperConnection.chunkCoder(Runnable::run); // chunks are coded in place unless a test says otherwise
         listener = mock(ServerGamePacketListenerImpl.class);
         listener.player = mock(ServerPlayer.class);
         world = mock(ServerLevel.class, RETURNS_DEEP_STUBS);
@@ -60,7 +61,10 @@ class NebPipelineTest {
         handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20)); channel.runPendingTasks();
         assertNotNull(readOutbound()); // minecraft:register
     }
-    @AfterEach void close() { if (channel != null) channel.finishAndReleaseAll(); }
+    @AfterEach void close() {
+        if (channel != null) channel.finishAndReleaseAll();
+        NebPaperConnection.chunkCoder(null);
+    }
     private record Payload(String type, byte[] data) {}
     private Payload readOutbound() {
         ByteBuf output = channel.readOutbound(); if (output == null) return null;
@@ -592,6 +596,34 @@ class NebPipelineTest {
         channel.writeOutbound(encodedChunk(4, -5, snapshot));
             assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
         assertEquals(1, metric("codecChunks"));
+        }
+    }
+    @Test void whileAChunkIsCodedWhatFollowsItWaitsInOrderButKeepAlivesDoNot() throws Exception {
+        List<Runnable> coding = new ArrayList<>();
+        NebPaperConnection.chunkCoder(coding::add);
+        installCodec(); enable();
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(encodedChunk(4, -5, codecFixture()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(new BlockPos(-3, 70, 2), Blocks.STONE.defaultBlockState()));
+            channel.writeOutbound(new ClientboundKeepAlivePacket(9));
+            // The chunk is being coded elsewhere: the event loop is free, and only the keep-alive goes meanwhile.
+            assertEquals(List.of("minecraft:keep_alive"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            assertEquals(1, coding.size());
+            coding.removeFirst().run();
+            assertEquals(List.of("neb:chunk_v2", "minecraft:block_update"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            assertEquals(1, metric("codecChunks"));
+        }
+    }
+    @Test void whenCodingAChunkTakesTooLongTheNextOnesGoUncodedForAWhile() throws Exception {
+        installCodec(); enable();
+        handler.slowCodingNanos = 0; // every chunk counts as slow
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(encodedChunk(4, -5, codecFixture()));
+            assertEquals(List.of("neb:chunk_v2"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            channel.writeOutbound(encodedChunk(5, -5, codecFixture()));
+            assertEquals(List.of("minecraft:level_chunk_with_light"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            assertEquals(1, metric("codecChunks"));
+            assertEquals(1, metric("uncodedWhileSlow"));
         }
     }
     @Test void aStoringClientGetsAReferenceTheSecondTimeWithoutAnnouncingTheChunk() throws Exception {
