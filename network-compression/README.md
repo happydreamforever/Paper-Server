@@ -157,6 +157,31 @@ chunk next to an Android emulator) blocked the connection's event loop until the
 coding in place (`NebPaperConnection.chunkCoder(Runnable::run)`). See
 [the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#a-server-short-of-cpu).
 
+## Unseen detail and far light (1.23.0)
+
+Server only; config version 14 adds `transport.skip-unseen-detail` (default `true`) and
+`transport.far-light-batch-ms` (default `4000`, 0-10000).
+
+- `EntityTrim` (applied in `NebPaperConnection.enqueue`, so also to what `EntityPacer` releases): zeroes the velocity
+  of `entity_position_sync` (the 1.21.11 client's handler reads position, rotation and on-ground only), puts its
+  position on the 1/4096 grid of vanilla's `VecDeltaCodec` and its rotation on `packDegrees`; rounds
+  `move_entity_pos(_rot)` to `STEP` = 32/4096 block with a per-entity remainder (reset by a sync, by the absolute
+  axes of a `teleport_entity` and by `remove_entities`) and drops position-only moves that round to nothing.
+- `LeafUpdates` (with `NmsLeaves`): per client, the kind of non-persistent leaf at each place of the sections that
+  hold any (4 KB per section, at most 1024 sections), filled from every chunk packet in `dropBlocks` and from every
+  block change in `gatherBlocks`. A far change to the same kind of leaf (only `distance` differs) is not put into
+  the `neb:block_batch`. Block changes that pass unseen (before activation, inside bundles) forget their section.
+  `ChunkCodecSupport.identicalBlockShare(body, other, leaves)` ignores the same difference when a predicted chunk
+  is accepted.
+- `LightState.takeDue(now, wait)`: each waiting chunk remembers when its first update came; the light timer sends
+  the chunks within `NEAR_LIGHT_CHUNKS` (3) of the player every `light-batch-ms` and the others after
+  `far-light-batch-ms`. `sentAsIs` now removes what an update that goes as it is replaces, so light need not be
+  flushed before every bundle.
+
+Recording analysis that led here (`livetest/rec_breakdown.py`, `sim_*.py`): entity sync 52 -> 23 KB, moves -12 KB,
+60% of block changes were leaf distances, 4354 light updates touched only 427 chunks. See
+[the guide](../docs/NETWORK_COMPRESSION_GUIDE.md#what-is-left-out).
+
 ## Terrain codec (1.3.0 / solecraft.11, palette-order fix in 1.3.1 / solecraft.12)
 
 > **1.5.0 / solecraft.15:** format 4 blends what a chunk has shown so far in the same neighbour context into the shared prior while coding block states (about 5% fewer coded bytes on a held-out seed), and the prior is retrained on 485 chunks from several seeds. A wider neighbourhood context (two below, north-west) was tried and rejected: it fitted the training chunks and gained nothing on a new seed. End-to-end on a fresh map (Paper plus the Fabric client, spectator walk, view distance 6): about 1.75 KB per chunk on the wire, with chunks about 99% of all traffic.

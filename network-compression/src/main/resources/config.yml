@@ -1,7 +1,7 @@
 # SolecraftNetworkCompression - the only configuration file for this plugin.
 # Restart the server after editing. Full reference: docs/NETWORK_COMPRESSION_GUIDE.md
 # Sizes use decimal units: 1 KB = 1,000 bytes.
-config-version: 13
+config-version: 14
 
 # Compressed transport for Amethyst clients that carry the bundled NEB mod.
 # Vanilla clients are never affected and keep ordinary Minecraft traffic.
@@ -65,6 +65,11 @@ transport:
   # Send the movement of entities more than 24 blocks away 2.5 times a second instead of up to 20; they move
   # less smoothly at that distance. Used with clients that support inline-frames.
   pace-far-entities: true
+  # Do not send what a client cannot show: the velocity in entity position syncs (the client never reads it),
+  # entity moves smaller than 1/128 block (the remainder is carried into the next move, so an entity is never
+  # shown more than 4 mm from where it is), and changes of a leaf block's distance to its log (all distances
+  # look alike; in a forest these are most block changes). Needs no client support.
+  skip-unseen-detail: true
   # Let capable clients write their movement packets compactly: positions rounded to less than a
   # millionth of a block, rotations to 1/64 degree. Needs field-codec.
   compact-movement: true
@@ -72,6 +77,10 @@ transport:
   # updates cost. The client still lights its own block changes at once. 0-2000; 0 sends each on its own.
   # Used with clients that support it (solecraft.30+).
   light-batch-ms: 500
+  # The same for chunks more than 3 chunks from the player, where it is hardly seen: while a player moves, the
+  # light at the edge of what is loaded changes several times within seconds, and waiting sends it once.
+  # 0-10000; 0 (or no more than light-batch-ms) treats all chunks alike.
+  far-light-batch-ms: 4000
   # How long (ms) a change of a block more than 16 blocks from the player may wait to be sent together with
   # others, which cuts what flowing water and lava cost. Closer changes, and your own, are never delayed.
   # 0-2000; 0 sends each at once. Used with clients that support it (solecraft.31+).

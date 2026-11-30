@@ -961,6 +961,80 @@ class NebPipelineTest {
                 farToo, net.minecraft.world.level.block.Block.getId(Blocks.LAVA.defaultBlockState())), changes);
         }
     }
+    @Test void aLeafThatOnlyChangesItsDistanceIsNotSentButEveryOtherChangeIs() throws Exception {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, false, false, false, new NebPaperConnection.Extras(false, false, false, false, 0, 500, 0, 100, 0, 0, true, 0));
+        when(listener.player.getY()).thenReturn(70.0);
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        var leaf = Blocks.OAK_LEAVES.defaultBlockState();
+        var distance = net.minecraft.world.level.block.LeavesBlock.DISTANCE;
+        BlockPos far = new BlockPos(83, 70, 2), farToo = new BlockPos(84, 70, 2), grown = new BlockPos(85, 70, 2);
+        try (var client = new NebCompression()) {
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(far, leaf.setValue(distance, 7)));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(farToo, leaf.setValue(distance, 7)));
+            channel.advanceTimeBy(500, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertEquals(List.of("neb:block_batch"), entries(client, flushBatch()).stream().map(Entry::type).toList());
+            // The server corrects the distances; one leaf decays, a birch leaf takes the place of another, and one is new.
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(far, leaf.setValue(distance, 3)));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(far, leaf.setValue(distance, 2)));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(farToo, leaf.setValue(distance, 4)));
+            channel.advanceTimeBy(600, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            assertNull(readOutbound(), "nothing a client could show has changed");
+            assertEquals(3, metric("leafUpdatesLeftOut"));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(far, Blocks.AIR.defaultBlockState()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(farToo, Blocks.BIRCH_LEAVES.defaultBlockState()));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(grown, leaf.setValue(distance, 5)));
+            channel.writeOutbound(new ClientboundBlockUpdatePacket(grown, leaf.setValue(distance, 1)));
+            channel.advanceTimeBy(500, TimeUnit.MILLISECONDS);
+            channel.runScheduledPendingTasks();
+            List<Entry> sent = entries(client, flushBatch());
+            assertEquals(List.of("neb:block_batch"), sent.stream().map(Entry::type).toList());
+            Map<BlockPos, Integer> changes = new HashMap<>();
+            net.solecraft.networkcompression.chunkcodec.BlockBatch.read(sent.getFirst().body(), (x, y, z, place, state) ->
+                changes.put(new BlockPos(x * 16 + (place >> 8), y * 16 + (place & 15), z * 16 + (place >> 4 & 15)), state));
+            assertEquals(Map.of(far, 0, farToo, net.minecraft.world.level.block.Block.getId(Blocks.BIRCH_LEAVES.defaultBlockState()),
+                grown, net.minecraft.world.level.block.Block.getId(leaf.setValue(distance, 5))), changes);
+        }
+    }
+    @Test void entityMovementLosesOnlyWhatTheClientCannotShow() throws Exception {
+        drainOutbound();
+        channel.pipeline().remove(NebPaperConnection.NAME);
+        handler = NebPaperConnection.install(listener, new NebPaperConnection.Options(true, false, 10, 20), false, false, false,
+            true, false, false, false, new NebPaperConnection.Extras(false, false, false, false, 0, 0, 0, 100, 0, 0, true, 0));
+        channel.runPendingTasks();
+        assertEquals("minecraft:register", readOutbound().type());
+        enable();
+        var protocol = GameProtocols.CLIENTBOUND_TEMPLATE.bind(RegistryFriendlyByteBuf.decorator(RegistryAccess.EMPTY));
+        try (var client = new NebCompression()) {
+            var place = new net.minecraft.world.entity.PositionMoveRotation(new net.minecraft.world.phys.Vec3(10.123456789, 64, -3.3),
+                new net.minecraft.world.phys.Vec3(0.07, -0.08, 0.09), 37.3f, 12.9f);
+            channel.writeOutbound(new ClientboundEntityPositionSyncPacket(77, place, true));
+            channel.writeOutbound(new ClientboundMoveEntityPacket.Pos(77, (short) 5, (short) 0, (short) 5, true));
+            channel.writeOutbound(new ClientboundMoveEntityPacket.Pos(77, (short) 100, (short) 0, (short) 5, true));
+            List<Entry> sent = entries(client, flushBatch());
+            assertEquals(List.of("minecraft:entity_position_sync", "minecraft:move_entity_pos"), sent.stream().map(Entry::type).toList());
+            ByteBuf body = Unpooled.buffer();
+            try {
+                net.minecraft.network.VarInt.write(body, packetId("minecraft:entity_position_sync"));
+                body.writeBytes(sent.getFirst().body());
+                var sync = (ClientboundEntityPositionSyncPacket) protocol.codec().decode(body);
+                assertEquals(77, sync.id());
+                assertEquals(Math.round(10.123456789 * 4096) / 4096.0, sync.values().position().x);
+                assertEquals(net.minecraft.world.phys.Vec3.ZERO, sync.values().deltaMovement());
+                assertEquals(net.minecraft.util.Mth.unpackDegrees(net.minecraft.util.Mth.packDegrees(37.3f)), sync.values().yRot());
+                assertTrue(sync.onGround());
+            } finally { body.release(); }
+            // 5 + 100 = 105 -> 96 (three steps of 1/128 block), 5 + 5 = 10 -> 0.
+            java.nio.ByteBuffer move = java.nio.ByteBuffer.wrap(sent.get(1).body(), 1, 6);
+            assertEquals(96, move.getShort()); assertEquals(0, move.getShort()); assertEquals(0, move.getShort());
+        }
+    }
     @Test void aForgottenChunkThatWasStillWaitingIsNeverSent() throws Exception {
         when(world.dimension()).thenReturn(net.minecraft.world.level.Level.OVERWORLD);
         drainOutbound();
@@ -1368,6 +1442,11 @@ class NebPipelineTest {
         assertEquals(6, metric("full"));
     }
 
+    private static int packetId(String name) {
+        int[] found = {-1};
+        GameProtocols.CLIENTBOUND_TEMPLATE.details().listPackets((type, id) -> { if (type.id().toString().equals(name)) found[0] = id; });
+        return found[0];
+    }
     private long metric(String name) throws ReflectiveOperationException {
         Field field = NebPaperConnection.class.getDeclaredField(name); field.setAccessible(true);
         return field.getLong(handler);

@@ -102,6 +102,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             + "; batch=" + settings.batchWaitMillis() + "ms; inline-frames=" + (settings.inlineFrames() ? "on" : "off")
             + "; console=" + (settings.consoleEnabled() ? "every " + settings.consoleIntervalSeconds() + "s" : "off")
             + "; debug-log=" + (settings.debugFileLogging() ? "plugins/" + getName() + "/debug" : "off")
+            + "; skip-unseen-detail=" + (settings.skipUnseenDetail() ? "on" : "off")
             + "; packet-recording=" + (settings.packetRecording() ? "ON" : "off"));
         if (Boolean.getBoolean(PluginSettings.LEGACY_RECORDING_PROPERTY)) {
             getLogger().warning("-D" + PluginSettings.LEGACY_RECORDING_PROPERTY + " is deprecated; use debug.packet-recording in config.yml.");
@@ -229,7 +230,7 @@ public final class NetworkCompressionPlugin extends JavaPlugin implements Listen
             settings.nearTerrainFirst(), settings.paceFarEntities(), settings.lightBatchMillis(),
             player.getListeningPluginChannels().contains(NebPaperConnection.BLOCK_BATCH_CAPABILITY) ? settings.blockBatchMillis() : 0,
             settings.hiddenChunksPerSecond(), settings.acceptPredictedPercent(), settings.joinTerrainWaitSeconds(),
-            settings.teleportTerrainWaitSeconds());
+            settings.teleportTerrainWaitSeconds(), settings.skipUnseenDetail(), settings.farLightBatchMillis());
         var baseline = BaselineWorld.get();
         if (baselineCapable && baseline != null && player.getWorld().getEnvironment() == org.bukkit.World.Environment.NORMAL) {
             // Copies kept on disk are read while the connection is being set up, ahead of the first chunks.

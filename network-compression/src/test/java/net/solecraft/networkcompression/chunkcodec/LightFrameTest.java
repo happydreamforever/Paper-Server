@@ -165,6 +165,36 @@ class LightFrameTest {
         assertFalse(server.isWaiting());
     }
 
+    @Test void farChunksWaitLongerSoThatLightChangingAgainGoesOnce() {
+        byte[] first = withTorch(filled(0), 3, 3, 3, 9), second = withTorch(filled(0), 9, 9, 9, 9), third = withTorch(filled(0), 5, 5, 5, 12);
+        LightState server = new LightState();
+        Client client = new Client();
+        send(server, client, 0, 0, Map.of(4, filled(0)));
+        send(server, client, 9, 0, Map.of(4, filled(0)));
+        long second1 = 1_000_000_000L;
+        // Chunk 0,0 is near (no wait), chunk 9,0 far (4 s).
+        java.util.function.LongUnaryOperator wait = position -> (int) position == 0 ? 0 : 4 * second1;
+        server.add(key(0, 0), data(Map.of(4, first), 0, 0), 0);
+        server.add(key(9, 0), data(Map.of(4, first), 0, 0), 0);
+        assertEquals(1, client.read(server.takeDue(second1 / 2, wait)), "only the near chunk");
+        assertNull(server.takeDue(second1 / 2, wait));
+        assertTrue(server.isWaiting());
+        server.add(key(9, 0), data(Map.of(4, second), 0, 0), second1);
+        server.add(key(9, 0), data(Map.of(4, third), 0, 0), 2 * second1);
+        assertNull(server.takeDue(3 * second1, wait));
+        assertEquals(1, client.read(server.takeDue(4 * second1, wait)), "three updates of the far chunk, sent as one");
+        assertSameLight(Map.of(4, third), client.held.get(key(9, 0)), "the last light");
+        assertSameLight(Map.of(4, first), client.held.get(key(0, 0)), "near");
+        assertFalse(server.isWaiting());
+        // An update that goes to the client as it is replaces what still waits for that section.
+        server.add(key(9, 0), data(Map.of(4, first), 0, 0), 5 * second1);
+        server.sentAsIs(key(9, 0), data(Map.of(4, second), 0, 0));
+        assertFalse(server.isWaiting());
+        server.add(key(9, 0), data(Map.of(4, second), 0, 0), 6 * second1);
+        byte[] same = server.takeDue(20 * second1, wait);
+        assertTrue(same.length < 40, "the client already holds that light: " + same.length);
+    }
+
     @Test void aLostBaseIsReportedAndLaterBatchesWaitForAFreshOne() {
         byte[] base = withTorch(filled(0), 5, 5, 5, 14), next = withTorch(base, 12, 12, 12, 6);
         LightState server = new LightState();

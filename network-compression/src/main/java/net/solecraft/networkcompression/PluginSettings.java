@@ -17,8 +17,9 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
                              boolean packetRecording, long packetRecordingLimitBytes, long debugMaxFileBytes,
                              boolean compactMovement, boolean nearTerrainFirst, boolean paceFarEntities, int lightBatchMillis,
                              long predictionStoreBytes, int blockBatchMillis, int hiddenChunksPerSecond,
-                             double acceptPredictedPercent, int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds) {
-    public static final int CONFIG_VERSION = 13;
+                             double acceptPredictedPercent, int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds,
+                             boolean skipUnseenDetail, int farLightBatchMillis) {
+    public static final int CONFIG_VERSION = 14;
     /** Environment variables that override {@code transport.join-terrain-wait-seconds} and the teleport wait. */
     public static final String JOIN_WAIT_ENV = "NETCOMP_JOIN_TERRAIN_WAIT_SECONDS",
         TELEPORT_WAIT_ENV = "NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS";
@@ -75,7 +76,9 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
             acceptPredicted(config.getDouble("transport.accept-predicted-terrain-percent", DEFAULT_ACCEPT_PREDICTED_PERCENT)),
             seconds(env, JOIN_WAIT_ENV, config.getInt("transport.join-terrain-wait-seconds", DEFAULT_JOIN_TERRAIN_WAIT_SECONDS)),
             seconds(env, TELEPORT_WAIT_ENV,
-                config.getInt("transport.teleport-terrain-wait-seconds", DEFAULT_TELEPORT_TERRAIN_WAIT_SECONDS)));
+                config.getInt("transport.teleport-terrain-wait-seconds", DEFAULT_TELEPORT_TERRAIN_WAIT_SECONDS)),
+            config.getBoolean("transport.skip-unseen-detail", true),
+            clamp(config.getInt("transport.far-light-batch-ms", 4000), 0, 10000));
     }
 
     /** A wait in seconds, 0-600: the environment variable when it holds a whole number, else the file's value. */
@@ -159,6 +162,16 @@ public record PluginSettings(boolean transportEnabled, int batchWaitMillis, bool
         if (!stored.contains("transport.teleport-terrain-wait-seconds", true)) {
             notes.add("transport.teleport-terrain-wait-seconds = " + target.getInt("transport.teleport-terrain-wait-seconds")
                 + " (new: after a teleport, terrain waits up to this long for both sides to generate it; 0 = no wait)");
+        }
+        if (!stored.contains("transport.skip-unseen-detail", true)) {
+            notes.add("transport.skip-unseen-detail = " + target.getBoolean("transport.skip-unseen-detail")
+                + " (new: what a client cannot show is not sent: the velocity in entity position syncs, entity moves below"
+                + " 1/128 block, changes of a leaf's distance to its log)");
+        }
+        if (!stored.contains("transport.far-light-batch-ms", true)) {
+            notes.add("transport.far-light-batch-ms = " + target.getInt("transport.far-light-batch-ms")
+                + " (new: light updates of chunks more than 3 chunks from the player wait up to this long, so that light"
+                + " that changes again is sent once; 0 = as light-batch-ms)");
         }
         int batch = target.getInt("transport.batch-wait-ms", RECOMMENDED_BATCH_WAIT_MS);
         if (batch < RECOMMENDED_BATCH_WAIT_MS) {

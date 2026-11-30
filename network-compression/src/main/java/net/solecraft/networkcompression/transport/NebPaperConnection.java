@@ -61,11 +61,13 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     /** Later client abilities, decided at install time from the client's advertisement and config. */
     public record Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
                          int blockBatchMillis, int hiddenChunksPerSecond, double acceptPredictedPercent,
-                         int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds) {
+                         int joinTerrainWaitSeconds, int teleportTerrainWaitSeconds, boolean skipUnseen, int farLightBatchMillis) {
         /** Only exact terrain: a chunk the client predicts is corrected in every block. */
         public static final double EXACT = 100;
         /** Longest join or teleport wait that may be chosen, in seconds. */
         public static final int MAX_JOIN_WAIT_SECONDS = 600;
+        /** Longest time the light of far chunks may wait, in ms. */
+        public static final int MAX_FAR_LIGHT_MILLIS = 10000;
         public static final Extras NONE = new Extras(false, false, false, false);
         /** Without gathering: every light update is sent as a batch of its own, and every block change at once. */
         public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities) {
@@ -94,8 +96,16 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, hiddenChunksPerSecond,
                 acceptPredictedPercent, joinTerrainWaitSeconds, 0);
         }
+        /** Everything is sent, also what the client cannot show ({@link EntityTrim}, {@code LeafUpdates}). */
+        public Extras(boolean moveCodec, boolean implicitCache, boolean waitForTerrain, boolean paceEntities, int lightBatchMillis,
+                      int blockBatchMillis, int hiddenChunksPerSecond, double acceptPredictedPercent, int joinTerrainWaitSeconds,
+                      int teleportTerrainWaitSeconds) {
+            this(moveCodec, implicitCache, waitForTerrain, paceEntities, lightBatchMillis, blockBatchMillis, hiddenChunksPerSecond,
+                acceptPredictedPercent, joinTerrainWaitSeconds, teleportTerrainWaitSeconds, false, 0);
+        }
         public Extras {
             lightBatchMillis = Math.max(0, Math.min(2000, lightBatchMillis));
+            farLightBatchMillis = Math.max(0, Math.min(MAX_FAR_LIGHT_MILLIS, farLightBatchMillis));
             blockBatchMillis = Math.max(0, Math.min(2000, blockBatchMillis));
             hiddenChunksPerSecond = Math.max(0, Math.min(20, hiddenChunksPerSecond));
             acceptPredictedPercent = Double.isNaN(acceptPredictedPercent) ? EXACT : Math.max(0, Math.min(EXACT, acceptPredictedPercent));
@@ -212,7 +222,20 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     private final Set<Long> retryPlain = new HashSet<>();
     private long rebuildFailures;
     /** Gathers the movement of far entities; null when switched off. */
+    /** The leaves of the block registry; tests name their own. */
+    static java.util.function.Supplier<net.solecraft.networkcompression.chunkcodec.LeafUpdates.Leaves> leafStates =
+        net.solecraft.networkcompression.chunkcodec.NmsLeaves::get;
     private EntityPacer pacer;
+    /** Leaves out what the client cannot show of entity movement; null when everything is sent. */
+    private EntityTrim trim;
+    /** Light of chunks farther than {@link #NEAR_LIGHT_CHUNKS} from the player may wait this long, so that what changes again goes once; 0: as near. */
+    private long farLightNanos;
+    static final int NEAR_LIGHT_CHUNKS = 3;
+    private java.util.function.LongSupplier lightClock = System::nanoTime;
+    void lightClock(java.util.function.LongSupplier clock) { lightClock = clock; }
+    /** Finds the changes of leaves the client cannot show; null when everything is sent. */
+    private net.solecraft.networkcompression.chunkcodec.LeafUpdates leaves;
+    private long leafUpdatesLeftOut;
     private io.netty.util.concurrent.ScheduledFuture<?> paceTask;
     private static final long PACE_CHECK_MS = 100;
     /** The last chunk body written in the canonical form, and what it was written from. */
@@ -338,7 +361,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
     }
     /** What a chunk is coded from: everything read from the connection's state beforehand. */
     private record ChunkJob(int x, int z, long position, ServerLevel world, byte[] snapshot, long hash, int minY,
-                            byte[] baseline, long use, double acceptShare, ByteBuf source, ByteBuf packetBody, ChannelPromise promise) {}
+                            byte[] baseline, long use, double acceptShare,
+                            net.solecraft.networkcompression.chunkcodec.LeafUpdates.Leaves alike,
+                            ByteBuf source, ByteBuf packetBody, ChannelPromise promise) {}
     /** A coded chunk: null {@code encoded} when it goes as it is. {@code nanos}: how long coding took. */
     private record Coded(byte[] encoded, boolean usedBaseline, byte[] body, long bodyHash, double acceptedShare, long nanos) {}
     /** Something written while a chunk was being coded; {@code released}: it came from the chunk hold. */
@@ -412,6 +437,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         handler.baselineOffered = handler.chunkCodec && baselineCapable;
         if (inlineCapable && lightCapable) handler.lightState = new net.solecraft.networkcompression.chunkcodec.LightState();
         handler.lightBatchMillis = extras.lightBatchMillis();
+        handler.farLightNanos = extras.farLightBatchMillis() > extras.lightBatchMillis() ? TimeUnit.MILLISECONDS.toNanos(extras.farLightBatchMillis()) : 0;
         if (handler.fieldsOffered && extras.moveCodec()) handler.moves = new MoveCodec();
         if (inlineCapable && extras.blockBatchMillis() > 0) handler.blocks = new BlockBatch();
         handler.blockBatchMillis = extras.blockBatchMillis();
@@ -423,6 +449,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         }
         if (inlineCapable && extras.hiddenChunksPerSecond() > 0) handler.partial = new PartialChunks(extras.hiddenChunksPerSecond());
         if (inlineCapable && extras.paceEntities()) handler.pacer = new EntityPacer();
+        if (extras.skipUnseen()) {
+            handler.trim = new EntityTrim();
+            if (handler.blocks != null) handler.leaves = new net.solecraft.networkcompression.chunkcodec.LeafUpdates(leafStates.get());
+        }
         handler.acceptPredictedShare = extras.acceptPredictedPercent() / Extras.EXACT;
         Channel channel = listener.connection.channel;
         channel.eventLoop().execute(() -> {
@@ -479,6 +509,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         listener.connection.channel.eventLoop().execute(() -> {
             transitioning = true; references.clear(); suppressed.clear(); retryPlain.clear();
             if (blocks != null) blocks.clear();
+            if (leaves != null) leaves.clear();
             if (partial != null) partial.clear();
         });
     }
@@ -486,6 +517,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         listener.connection.channel.eventLoop().execute(() -> {
             String previous = dimension(world); world = next; transitioning = false; references.clear(); suppressed.clear(); retryPlain.clear();
             if (blocks != null) blocks.clear();
+            if (leaves != null) leaves.clear();
             if (partial != null) partial.clear();
             networkLog("neb_world_change", true, out -> out.addProperty("from_dimension", previous));
         });
@@ -578,7 +610,8 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         if (lightState != null && type != null && followLight(type, copy, source, promise)) return;
         if ("minecraft:bundle_delimiter".equals(type)) {
             // Light and blocks that wait must not end up inside a bundle.
-            if (!passingBundle && lightState != null) sendLight();
+            // (With far light waiting longer the timer keeps out of bundles by itself, and an update that goes as it is replaces what waits.)
+            if (!passingBundle && lightState != null && farLightNanos == 0) sendLight();
             if (!passingBundle && blocks != null) sendBlocks();
             // Delimiters are pipeline structure, never gameplay packets. Aggregating
             // only the members would defer their replay until after the vanilla
@@ -609,7 +642,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 // The player moves or leaves this world: what waits goes first, or no longer matters.
                 if ("minecraft:player_position".equals(type)) sendBlocks();
                 else if ("minecraft:respawn".equals(type) || "minecraft:start_configuration".equals(type)
-                    || "minecraft:login".equals(type)) blocks.clear();
+                    || "minecraft:login".equals(type)) {
+                    blocks.clear();
+                    if (leaves != null) leaves.clear();
+                }
             }
             flushPending();
             if ("minecraft:respawn".equals(type)) {
@@ -742,9 +778,19 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         int start = packetBody.readerIndex(), length = packetBody.readableBytes();
         if (type.equals("minecraft:level_chunk_with_light") && length > 8) {
             blocks.removeChunk(packetBody.getInt(start), packetBody.getInt(start + 4));
+            // The client holds this chunk's leaves from now on, however the chunk is sent.
+            if (leaves != null) leaves.chunk(packetBody.getInt(start), packetBody.getInt(start + 4), world.getMinY() >> 4, chunkBody(packetBody));
         } else if (type.equals("minecraft:forget_level_chunk") && length == 8) {
             long position = packetBody.getLong(start);
             blocks.removeChunk((int) position, (int) (position >> 32));
+            if (leaves != null) leaves.forget((int) position, (int) (position >> 32));
+        } else if (leaves != null && (!enabled || passingBundle) && length >= 8) {
+            // A block change that goes as it is, without being looked at: what that section holds is no longer known.
+            if (type.equals("minecraft:section_blocks_update")) leaves.forgetSection(packetBody.getLong(start));
+            else if (type.equals("minecraft:block_update")) {
+                long at = packetBody.getLong(start);
+                leaves.forgetSection(BlockBatch.section((int) (at >> 38) >> 4, (int) (at << 52 >> 52) >> 4, (int) (at << 26 >> 38) >> 4));
+            }
         }
     }
 
@@ -786,14 +832,27 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         } catch (RuntimeException unexpected) {
             return false; // an unforeseen form of a packet goes as it is
         }
+        // A leaf whose distance to its log changed looks the same: such a change is not sent.
+        boolean[] unseen = null;
+        int kept = places.length;
+        if (leaves != null) {
+            for (int i = 0; i < places.length; i++) {
+                if (!leaves.unseen(section, places[i], states[i])) continue;
+                if (unseen == null) unseen = new boolean[places.length];
+                unseen[i] = true;
+                kept--;
+            }
+        }
         if (nearPlayer(section, places)) {
             // Sent at once, so an older change of the same block must not follow it.
             for (int place : places) blocks.remove(section, place);
             return false;
         }
-        if (blocks.size() + places.length > BlockBatch.MAX_CHANGES) sendBlocks();
-        for (int i = 0; i < places.length; i++) blocks.put(section, places[i], states[i]);
-        blockChanges += places.length;
+        leafUpdatesLeftOut += places.length - kept;
+        if (kept == 0) return true;
+        if (blocks.size() + kept > BlockBatch.MAX_CHANGES) sendBlocks();
+        for (int i = 0; i < places.length; i++) if (unseen == null || !unseen[i]) blocks.put(section, places[i], states[i]);
+        blockChanges += kept;
         scheduleBlocks();
         return true;
     }
@@ -856,12 +915,12 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     lightState.sentAsIs(position, data);
                     return false;
                 }
-                if (!lightState.add(position, data)) return false;
+                if (!lightState.add(position, data, lightClock.getAsLong())) return false;
                 lightFrames++;
                 lightVanillaBytes += length;
                 source.release();
                 promise.trySuccess();
-                if (lightBatchMillis == 0 || lightState.isFull()) sendLight();
+                if (lightBatchMillis == 0 || (farLightNanos == 0 ? lightState.isFull() : lightState.isOverfull())) sendLight();
                 else scheduleLight();
                 return true;
             }
@@ -877,9 +936,24 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             if (closed || reconfiguring || !enabled) return;
             // Never in the middle of a bundle or a change of worlds.
             if (passingBundle || transitioning) { scheduleLight(); return; }
-            try { sendLight(); }
+            try { sendDueLight(); }
             catch (RuntimeException failure) { fail(failure); }
         }, lightBatchMillis, TimeUnit.MILLISECONDS);
+    }
+
+    /** Sends the light updates whose time has come: all of them, or with {@link #farLightNanos} those near the player and the far ones that have waited that long. */
+    private void sendDueLight() {
+        if (farLightNanos == 0) { sendLight(); return; }
+        long now = lightClock.getAsLong();
+        int centerX = playerChunkX(), centerZ = playerChunkZ();
+        byte[] frame;
+        while ((frame = lightState.takeDue(now, position -> Math.max(Math.abs((int) position - centerX), Math.abs((int) (position >> 32) - centerZ))
+                <= NEAR_LIGHT_CHUNKS ? 0 : farLightNanos)) != null) {
+            lightBatches++;
+            lightFrameBytes += frame.length;
+            enqueue("neb:light_batch", frame, context.newPromise());
+        }
+        if (lightState.isWaiting()) scheduleLight();
     }
 
     /** Sends the light updates that wait, as one batch. */
@@ -915,6 +989,10 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
         enqueue(type, bytes, promise);
     }
     private void enqueue(String type, byte[] body, ChannelPromise promise) {
+        if (trim != null) {
+            body = trim.apply(type, body);
+            if (body == null) { promise.trySuccess(); return; }
+        }
         if (pendingBytes + body.length + 512 > 256 * 1024 || pending.size() >= 256) flushPending();
         pending.add(new Outbound(type, body, promise)); pendingBytes += body.length + 8;
         if (flushTask == null) flushTask = context.executor().schedule(() -> {
@@ -1284,8 +1362,9 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                 differingSections += 24 - Long.bitCount(use & 0xffffffL);
             }
         }
+        // Leaves that differ only in their distance to a log look alike, so they do not count against the client's terrain.
         ChunkJob job = new ChunkJob(x, z, position, world, snapshot, hash, minY, baselineBody, use, acceptPredictedShare,
-            source, packetBody, promise);
+            trim != null && baselineBody != null ? leafStates.get() : null, source, packetBody, promise);
         chunkInFlight = true;
         try {
             java.util.concurrent.CompletableFuture.supplyAsync(() -> code(support, job), coder()).whenComplete((coded, failure) -> {
@@ -1309,7 +1388,7 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
             if (job.acceptShare() < 1) {
                 // Close enough: the client keeps the terrain it generated, block entities and light included, and
                 // the server sends only where the client's copy differs from its own (usually nothing).
-                double share = ChunkCodecSupport.identicalBlockShare(job.snapshot(), job.baseline());
+                double share = ChunkCodecSupport.identicalBlockShare(job.snapshot(), job.baseline(), job.alike());
                 if (share >= job.acceptShare()) {
                     try { encoded = support.encodeWithBaseline(job.baseline(), job.minY(), job.baseline(), job.use()); }
                     catch (RuntimeException failure) { encoded = null; }
@@ -1886,6 +1965,11 @@ public final class NebPaperConnection extends ChannelDuplexHandler {
                     ? String.format(Locale.ROOT, " (avg wait %.1f s)", chunkHold.nanosByKind[ChunkHold.TELEPORT] / 1e9
                         / chunkHold.waitsByKind[ChunkHold.TELEPORT]) : "") : "")
                 + ", client held " + heldRegions.size() + " regions at the end, " + regionsDisputed + " regions disputed");
+        }
+        if (trim != null) {
+            console("unseen detail left out: the velocity of " + trim.syncs + " entity position syncs, " + trim.movesLeftOut + " of "
+                + trim.moves + " entity moves (below 1/" + 4096 / EntityTrim.STEP + " block)"
+                + (leaves != null ? ", " + leafUpdatesLeftOut + " leaf distance changes" : ""));
         }
         if (slowCodingPauses > 0) {
             console(String.format(Locale.ROOT, "chunk coding was slow (up to %.1f s per chunk): %d chunks were sent without the "

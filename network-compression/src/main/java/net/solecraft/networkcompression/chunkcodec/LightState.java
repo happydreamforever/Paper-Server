@@ -17,12 +17,16 @@ public final class LightState {
     private static final int MAX_CHUNKS = 4096;
     /** A batch is due at once when this many chunks or arrays wait, so that it stays small. */
     private static final int FULL_CHUNKS = 256, FULL_ARRAYS = 64;
+    private static final int OVERFULL_CHUNKS = 768, OVERFULL_ARRAYS = 768;
 
     /** The updates of one chunk that wait, merged: the newest array or emptiness of each section. */
     private static final class Waiting {
         /** Keyed by {@code kind * 64 + mask bit}. */
         final TreeMap<Integer, byte[]> arrays = new TreeMap<>();
         final long[] empty = new long[2];
+        /** When the first of these updates came. */
+        final long since;
+        Waiting(long since) { this.since = since; }
     }
 
     /** Per chunk position, the packed array last sent, keyed by {@code kind * 64 + mask bit}. */
@@ -79,7 +83,10 @@ public final class LightState {
      * Takes a light update ({@code data}: its four masks and arrays) into the next batch. False when it has to
      * be sent as it is, now: the caller must then {@link #take} what waits first.
      */
-    public boolean add(long position, byte[] data) {
+    public boolean add(long position, byte[] data) { return add(position, data, 0); }
+
+    /** As {@link #add(long, byte[])}, at this time (nanoseconds), for {@link #takeDue}. */
+    public boolean add(long position, byte[] data, long now) {
         // A chunk never sent to this client stays unknown: it would ignore the update.
         if (!sent.containsKey(position)) return false;
         LightFrame.Update update;
@@ -88,7 +95,7 @@ public final class LightState {
             forget(position);
             return false;
         }
-        Waiting chunk = waiting.computeIfAbsent(position, key -> new Waiting());
+        Waiting chunk = waiting.computeIfAbsent(position, key -> new Waiting(now));
         int before = chunk.arrays.size(), array = 0;
         for (int kind = 0; kind < 2; kind++) {
             for (int bit = 0; bit < 64; bit++) {
@@ -112,13 +119,21 @@ public final class LightState {
         if (known == null) return;
         try {
             LightFrame.Update update = LightFrame.readVanilla(data);
+            Waiting older = waiting.get(position);
             int array = 0;
             for (int kind = 0; kind < 2; kind++) {
                 for (int bit = 0; bit < 64; bit++) {
-                    if ((update.masks()[2 + kind] >>> bit & 1) != 0) known.remove(kind * 64 + bit);
-                    if ((update.masks()[kind] >>> bit & 1) != 0) known.put(kind * 64 + bit, pack(update.arrays()[array++]));
+                    boolean emptied = (update.masks()[2 + kind] >>> bit & 1) != 0, set = (update.masks()[kind] >>> bit & 1) != 0;
+                    if (emptied) known.remove(kind * 64 + bit);
+                    if (set) known.put(kind * 64 + bit, pack(update.arrays()[array++]));
+                    // What still waits for this section is older than what the client now gets.
+                    if (older != null && (emptied || set)) {
+                        if (older.arrays.remove(kind * 64 + bit) != null) waitingArrays--;
+                        older.empty[kind] &= ~(1L << bit);
+                    }
                 }
             }
+            if (older != null && older.arrays.isEmpty() && older.empty[0] == 0 && older.empty[1] == 0) waiting.remove(position);
         } catch (IllegalArgumentException | IndexOutOfBoundsException unusual) {
             forget(position);
         }
@@ -129,10 +144,32 @@ public final class LightState {
     /** Whether so much waits that it should go now. */
     public boolean isFull() { return waiting.size() >= FULL_CHUNKS || waitingArrays >= FULL_ARRAYS; }
 
+    /** As {@link #isFull}, when far chunks wait longer ({@link #takeDue}): they are many more. */
+    public boolean isOverfull() { return waiting.size() >= OVERFULL_CHUNKS || waitingArrays >= OVERFULL_ARRAYS; }
+
     /** The batch of everything that waits, recorded as held by the client; null when nothing waits. */
     public byte[] take() {
         if (waiting.isEmpty()) return null;
-        List<Long> positions = new ArrayList<>(waiting.keySet());
+        return take(new ArrayList<>(waiting.keySet()));
+    }
+
+    /**
+     * A batch of the chunks that have waited long enough: {@code wait} gives the time (nanoseconds) a chunk at a
+     * position may wait. At most about {@link #FULL_ARRAYS} arrays go into one batch; call again until null.
+     */
+    public byte[] takeDue(long now, java.util.function.LongUnaryOperator wait) {
+        List<Long> due = new ArrayList<>();
+        int arrays = 0;
+        for (var entry : waiting.entrySet()) {
+            if (now - entry.getValue().since < wait.applyAsLong(entry.getKey())) continue;
+            due.add(entry.getKey());
+            arrays += entry.getValue().arrays.size();
+            if (arrays >= FULL_ARRAYS || due.size() >= FULL_CHUNKS) break;
+        }
+        return due.isEmpty() ? null : take(due);
+    }
+
+    private byte[] take(List<Long> positions) {
         // Neighbouring chunks follow each other, so their positions cost little.
         positions.sort((a, b) -> {
             int along = Integer.compare((int) (a >> 32), (int) (b >> 32));
@@ -158,7 +195,7 @@ public final class LightState {
             }
             chunk.arrays.forEach((key, array) -> known.put(key, pack(array)));
         }
-        dropWaiting();
+        for (long position : positions) drop(position);
         return frame;
     }
 

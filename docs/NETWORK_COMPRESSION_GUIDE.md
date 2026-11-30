@@ -1,6 +1,6 @@
 # Network compression: usage guide
 
-Server plugin **SolecraftNetworkCompression 1.22.2** and client mod **amethyst-neb `1.21.11-2+solecraft.32`**,
+Server plugin **SolecraftNetworkCompression 1.23.0** and client mod **amethyst-neb `1.21.11-2+solecraft.32`**,
 branch `feature/network-bandwidth-optimization` in both repositories. This file is identical in
 Paper-Server and Amethyst-Android. For problems, see the
 [debug guide](NETWORK_COMPRESSION_DEBUG.md).
@@ -33,6 +33,10 @@ Paper-Server and Amethyst-Android. For problems, see the
   to 20 s (60 s before 1.22.1) while the client generates its own; each chunk then follows as soon as both sides have it, at a
   fraction of the cost. The player stays on the loading screen meanwhile. See [waiting at join](#waiting-at-join);
   `transport.join-terrain-wait-seconds: 0` switches it off.
+- **Nothing a player cannot see (1.23.0).** The server no longer sends the velocity in entity position syncs
+  (the client never reads it), entity moves below 1/128 block, or changes of a leaf's distance to its log, and
+  the light of far chunks waits up to 4 s so that light changing again is sent once. About 12% less traffic in
+  the test session, with no client change. See [what is left out](#what-is-left-out).
 - **Chunk coding off the network thread (1.22.2).** A chunk is coded on separate threads, so a server short of
   CPU no longer holds up keep-alives (players were disconnected with "Timed out"). See
   [a server short of CPU](#a-server-short-of-cpu).
@@ -54,7 +58,7 @@ Paper-Server and Amethyst-Android. For problems, see the
 
 | Side | File | Where it goes | Contains |
 |---|---|---|---|
-| Server | `solecraft-network-compression-1.22.2.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
+| Server | `solecraft-network-compression-1.23.0.jar` | the server's `plugins/` folder | plugin + Zstd (natives for Windows, Linux, macOS); downloads nothing at startup |
 | Client | `amethyst-neb.jar` | inside the APK; the launcher copies it to `<gameDir>/mods/` | mod + the Fabric API modules it uses + Zstd + LevelDB |
 
 Exactly one file per side. Keep only one `solecraft-network-compression-*.jar` in `plugins/`.
@@ -62,7 +66,7 @@ The APK no longer ships `fabric-api-neb.jar`: on the first launch after upgradin
 renames an old copy to `fabric-api-neb.jar.disabled-by-neb`, unless another installed mod still
 needs Fabric API. Android Zstd natives come from the APK, so update the APK, not just the jar.
 
-**Client versions.** Plugins 1.17.0 to 1.22.2 and solecraft.31 and .32 share one prediction protocol, so
+**Client versions.** Plugins 1.17.0 to 1.23.0 and solecraft.31 and .32 share one prediction protocol, so
 either client works with them; solecraft.32 only unpacks chunks faster. With an older client the connection is still compressed, but chunks are sent plain
 and without prediction. **Check the client version after installing an APK**: the game log must list
 `neb-fabric 1.21.11-2+solecraft.32`, with the Fabric API modules nested under it and no separate
@@ -78,7 +82,7 @@ Gradle calls):
 .\gradlew.bat :network-compression:test :network-compression:jar --no-daemon --no-configuration-cache
 ```
 
-Result: `network-compression\build\libs\solecraft-network-compression-1.22.2.jar`.
+Result: `network-compression\build\libs\solecraft-network-compression-1.23.0.jar`.
 
 Client, from the Amethyst-Android checkout:
 
@@ -128,6 +132,7 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.inline-frames` | `true` | Put entity-spawn bundles, terrain cache references and keep-alives inside the batches instead of separate packets. Only used with clients that advertise it (solecraft.10+). |
 | `transport.chunk-codec` | `true` | Send uncached terrain in the lossless chunk coding. Needs `inline-frames` and a client with the same model. |
 | `transport.baseline` | `true` | Predict terrain from the world seed on both ends. Creates the `neb_baseline` world, sends the seed to the client, and turns itself off when anti-xray is enabled. Costs server CPU and memory; see [Server load](#server-load-of-terrain-prediction). |
+| `transport.far-light-batch-ms` | `4000` | Longest time a light update of a chunk more than 3 chunks from the player waits (0-10000; `0`, or no more than `light-batch-ms`, treats all chunks alike). **Light far away follows up to 4 s late.** |
 | `transport.light-batch-ms` | `500` | Longest time a light update waits to be sent together with others (0-2000; `0` = each on its own). The client still lights its own block changes at once. |
 | `transport.block-batch-ms` | `500` | Longest time a change of a block more than 16 blocks from the player waits to be sent with others (0-2000; `0` = each at once). |
 | `transport.prediction-store` | `true` | Keep every region generated for prediction on disk (about 0.35 MB per 8x8 chunks), so it is generated once and read afterwards. |
@@ -138,6 +143,7 @@ One file: `plugins/SolecraftNetworkCompression/config.yml`. Restart the server a
 | `transport.join-terrain-wait-seconds` | `20` | **The player waits on the loading screen.** After a join, once the seed is sent, terrain waits up to this many seconds for the client to generate its own; each chunk is sent as soon as both sides have it, whatever is left when the time is up (0-600; `0` = no wait). Overworld only; needs `baseline`. See [waiting at join](#waiting-at-join). Environment variable `NETCOMP_JOIN_TERRAIN_WAIT_SECONDS` takes precedence. Much longer waits can get phones disconnected. |
 | `transport.teleport-terrain-wait-seconds` | `30` | **The player sees no terrain at the new place meanwhile.** After a teleport (the view moves more than 2 chunks at once), new terrain waits up to this many seconds for both sides to generate it; each chunk is sent as soon as it is ready (0-600; `0` = no wait). Overworld only; needs `baseline`. Environment variable `NETCOMP_TELEPORT_TERRAIN_WAIT_SECONDS` takes precedence. See [waiting after a teleport](#waiting-after-a-teleport). |
 | `transport.near-terrain-first` | `false` | **The world appears later.** A chunk the client does not store waits until both sides hold its terrain: never the 3x3 around the player, at most 30 s. Needs `baseline`. |
+| `transport.skip-unseen-detail` | `true` | Do not send what a client cannot show: the velocity in entity position syncs, entity moves below 1/128 block (the remainder is carried, so an entity is never shown more than 4 mm off), and changes of a leaf block's distance to its log. Needs no client support. See [what is left out](#what-is-left-out). |
 | `transport.pace-far-entities` | `true` | Send movement of entities more than 24 blocks away 2.5 times a second; they move less smoothly at that distance. |
 | `transport.compact-movement` | `true` | Let capable clients write movement packets compactly (positions rounded to under a millionth of a block, rotation to 1/64 degree). Needs `field-codec`. |
 | `transport.terrain-chunks-per-second` | `0` | **The world appears later.** Cap on chunks sent to each player per second (Paper's own limit, minimum 1; `0` keeps it). Spreads join and teleport traffic over more time. Applies to every player. |
@@ -365,6 +371,29 @@ reported 16 s late; with 1.22.2 they kept coming every 10 s, the wait was report
 and the session used the same traffic (834 KB against 818 KB). Run the server on a machine of its own where you can;
 an emulator or a client on the same PC takes the CPU the server needs.
 
+## What is left out
+
+A recording of the test session (2026-11-30, 1.22.2) showed traffic a client can do nothing with. From 1.23.0 the
+server leaves it out; the packets stay ordinary Minecraft packets, so every client version works unchanged.
+
+| What | Why it is not needed | Setting |
+|---|---|---|
+| The velocity in `entity_position_sync` (24 of its 57 bytes, different every time) | The client reads the position, the rotation and the on-ground flag of that packet, never the velocity. The position is also put on the 1/4096 block grid that every later move is counted on (at most 0.1 mm), and the rotation gets the 1/256 turn all other rotation packets have. | `skip-unseen-detail` |
+| Entity moves below 1/128 block | Moves are sent in steps of 1/128 block and the remainder is carried into the next move, so an entity is never shown more than 4 mm from where it is and nothing adds up. Four of ten moves were smaller than that and are not sent at all. | `skip-unseen-detail` |
+| A leaf block changing only its distance to the nearest log | All distances look alike. After terrain is generated the server corrects that number in thousands of leaves: in the forest of the test, 60% of all block changes. The same difference no longer counts against a [predicted chunk](#accepting-predicted-terrain). The debug screen (F3) can show an outdated distance for a leaf. | `skip-unseen-detail` |
+| Light of far chunks that changes again | While a player moves, the light at the edge of the loaded world is corrected about ten times per chunk as its neighbours load. Chunks more than 3 chunks away now wait up to 4 s and send the result once; nearer chunks wait `light-batch-ms` as before. | `far-light-batch-ms` |
+
+**Console:** at disconnect, `unseen detail left out: the velocity of 2221 entity position syncs, 4324 of 11314 entity
+moves (below 1/128 block), 37357 leaf distance changes`.
+
+Measured on 2026-11-30 with the session of [accepting predicted terrain](#accepting-predicted-terrain) (20 s join
+wait, 30 s teleport wait, fresh world and client): 819 KB down with 1.22.2, 724 KB with 1.23.0 (-12%). The part of
+the session that is the same in every run, from the teleport on (60 s standing, 180 s walking, 30 s standing), fell
+from 412 KB to 335 KB (-19%); light updates fell from 55 KB to 38 KB, and 1011 instead of 987 predicted chunks were
+left as the client generated them. The join itself varies between runs by about 40 KB, with the spawn point and
+with how much terrain the client has generated when the join wait ends (99 chunks in the 1.22.2 run, 53 in the
+1.23.0 run). No chunk and no light update failed to rebuild.
+
 ## Waiting after a teleport
 
 A teleport into terrain neither side has generated cost as much as a join: about 275 KB in the test below. With
@@ -566,6 +595,8 @@ chunks generated afterwards; the client follows either.
   `100` where players must see the exact world.
 - `transport.join-terrain-wait-seconds`: `20` trades a longer first loading screen for less join traffic;
   keep it at about 20 s or below for phones (a 60 s wait got phones disconnected), or `0` to switch it off.
+- `transport.skip-unseen-detail: true` and `transport.far-light-batch-ms: 4000` (new in 1.23.0, on by default):
+  nothing a player sees is lost; set `far-light-batch-ms: 0` if light far away must follow within half a second.
 - `transport.teleport-terrain-wait-seconds`: `30` trades a few seconds in an empty world after a teleport for
   about a third of its traffic; set `0` on servers where players teleport often into unvisited terrain and
   must not wait.

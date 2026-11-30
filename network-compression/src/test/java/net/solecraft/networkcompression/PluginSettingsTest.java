@@ -223,6 +223,41 @@ class PluginSettingsTest {
         }
     }
 
+    @Test void unseenDetailIsLeftOutUnlessSwitchedOffAndAnOlderFileGainsTheKey() {
+        assertTrue(PluginSettings.read(new YamlConfiguration(), name -> null).skipUnseenDetail());
+        assertTrue(PluginSettings.read(bundledDefaults(), name -> null).skipUnseenDetail());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.skip-unseen-detail", false);
+        assertFalse(PluginSettings.read(config, name -> null).skipUnseenDetail());
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 13);
+        stored.set("transport.join-terrain-wait-seconds", 20);
+        YamlConfiguration target = bundledDefaults();
+        List<String> notes = PluginSettings.migrate(stored, target);
+        assertTrue(target.getBoolean("transport.skip-unseen-detail"));
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.skip-unseen-detail = true")), notes.toString());
+        assertEquals(PluginSettings.CONFIG_VERSION, target.getInt("config-version"));
+        stored.set("config-version", PluginSettings.CONFIG_VERSION);
+        stored.set("transport.skip-unseen-detail", false);
+        YamlConfiguration off = bundledDefaults();
+        assertTrue(PluginSettings.migrate(stored, off).stream().noneMatch(note -> note.startsWith("transport.skip-unseen-detail")));
+        assertFalse(PluginSettings.read(off, name -> null).skipUnseenDetail());
+    }
+
+    @Test void theLightOfFarChunksWaitsLongerAndAnOlderFileGainsTheKey() {
+        assertEquals(4000, PluginSettings.read(new YamlConfiguration(), name -> null).farLightBatchMillis());
+        assertEquals(4000, PluginSettings.read(bundledDefaults(), name -> null).farLightBatchMillis());
+        YamlConfiguration config = new YamlConfiguration();
+        config.set("transport.far-light-batch-ms", 0);
+        assertEquals(0, PluginSettings.read(config, name -> null).farLightBatchMillis(), "0 treats all chunks alike");
+        config.set("transport.far-light-batch-ms", 99999);
+        assertEquals(10000, PluginSettings.read(config, name -> null).farLightBatchMillis());
+        YamlConfiguration stored = new YamlConfiguration();
+        stored.set("config-version", 13);
+        List<String> notes = PluginSettings.migrate(stored, bundledDefaults());
+        assertTrue(notes.stream().anyMatch(note -> note.startsWith("transport.far-light-batch-ms = 4000")), notes.toString());
+    }
+
     @Test void hiddenTerrainFollowsLaterUnlessSwitchedOff() {
         assertEquals(2, PluginSettings.read(new YamlConfiguration()).hiddenChunksPerSecond());
         YamlConfiguration config = new YamlConfiguration();

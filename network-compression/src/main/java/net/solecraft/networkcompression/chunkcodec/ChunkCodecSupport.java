@@ -184,7 +184,13 @@ public final class ChunkCodecSupport {
      * The share (0-1) of block cells, over every section, whose block state is the same in both chunk bodies;
      * -1 when they cannot be compared (a container that does not unpack, or a different number of sections).
      */
-    public static double identicalBlockShare(byte[] body, byte[] other) {
+    public static double identicalBlockShare(byte[] body, byte[] other) { return identicalBlockShare(body, other, null); }
+
+    /**
+     * As {@link #identicalBlockShare(byte[], byte[])}, where two states of the same leaf that differ only in the
+     * distance to a log count as identical when {@code alike} is given: they look the same.
+     */
+    public static double identicalBlockShare(byte[] body, byte[] other, LeafUpdates.Leaves alike) {
         List<ChunkBodyCodec.Sec> ours, theirs;
         try {
             ours = ChunkBodyCodec.parse(body).sections;
@@ -195,7 +201,14 @@ public final class ChunkCodecSupport {
         for (int i = 0; i < ours.size(); i++) {
             int[] a = ours.get(i).cells, b = theirs.get(i).cells;
             if (a == null || b == null) return -1;
-            for (int cell = 0; cell < ChunkBodyCodec.CELLS; cell++) if (a[cell] != b[cell]) differing++;
+            for (int cell = 0; cell < ChunkBodyCodec.CELLS; cell++) {
+                if (a[cell] == b[cell]) continue;
+                if (alike != null) {
+                    int kind = alike.kind(a[cell]);
+                    if (kind != 0 && kind == alike.kind(b[cell])) continue;
+                }
+                differing++;
+            }
         }
         long cells = (long) ours.size() * ChunkBodyCodec.CELLS;
         return (cells - differing) / (double) cells;
